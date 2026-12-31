@@ -1,0 +1,11 @@
+{
+  "package": "magpie-plugin-loomy",
+  "name": "Loomy（讯飞）",
+  "providers": [
+    "loomy"
+  ],
+  "summary": {
+    "en": "iFlytek Loomy provider for Magpie with token-native daily check-in and onboarding task auto-claims.",
+    "zh": "讯飞 Loomy 供应商插件：纯 token 每日签到（2000 积分/天）、自动领取 8 项新手任务（最高 10000 积分，回读确认防虚报）、积分双钱包查询与多模型支持。"
+  }
+}
