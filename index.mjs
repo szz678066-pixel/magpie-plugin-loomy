@@ -276,6 +276,18 @@ const expired = (message) => Object.assign(new Error(message), { signIn: "expire
 const errorResponse = (status, message) =>
   new Response(JSON.stringify({ error: { message } }), { status, headers: { "content-type": "application/json" } })
 
+// Non-auth upstream errors (429 rate limit, 5xx, bare 403 WAF) pass status and
+// Retry-After through and always keep the sign-in. Only AUTH_CODES say expired.
+async function upstreamErrorPassthrough(res, prefix, preReadBody) {
+  const raw = preReadBody !== null && preReadBody !== undefined ? preReadBody : await res.text().catch(() => "")
+  let said = ""
+  try { said = messageOf(JSON.parse(raw)) } catch {}
+  const headers = { "content-type": "application/json", "x-magpie-sign-in": "kept" }
+  const ra = res.headers.get("retry-after")
+  if (ra) headers["retry-after"] = ra
+  return new Response(JSON.stringify({ error: { message: `${prefix}: ${said || raw.slice(0, 4096) || "无错误说明"}` } }), { status: res.status, headers })
+}
+
 /**
  * 「内容太长了，请精简输入或开启新对话」 does not name 「上下文」, so magpie
  * versions before v0.1.2189 do not match it with `tooLongRe`
@@ -439,7 +451,9 @@ async function businessRefusal(res, a) {
     r.headers.set("x-magpie-sign-in", "expired")
     return r
   }
-  return errorResponse(502, `Loomy 拒绝了请求：${said || "无错误说明"}（code=${code}）`)
+  const r = errorResponse(502, `Loomy 拒绝了请求：${said || "无错误说明"}（code=${code}）`)
+  r.headers.set("x-magpie-sign-in", "kept")
+  return r
 }
 
 // The gateway's verdict on a session is its business code: a made-up,
@@ -1126,22 +1140,90 @@ function acquireLoomyLock(id) {
     }
   } catch { return null }
 }
-function loomyTokenHeadersV1(token, withBody = false) {
+// Official desktop 2.0.2 identity (latest installer on loomy.xunfei.cn/api/download):
+// workspace requests use X-Loomy-Client: loomy-desktop/2.0.2 and the Electron
+// Chromium UA; non-GET workspace calls carry Origin: https://loomy.xunfei.cn and
+// strictly {"businessDate":"YYYY-MM-DD"} (extra body fields -> HTTP 400).
+const LOOMY_DESKTOP_VERSION = "2.0.2"
+const LOOMY_DESKTOP_UA =
+  "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Loomy/2.0.2 Chrome/144.0.7559.236 Electron/40.8.2 Safari/537.36"
+
+// account-scoped fixed device id (never random per request, never shared across accounts)
+function loomyAccountDeviceId(aOrToken) {
+  if (aOrToken && typeof aOrToken === "object") return deviceId(aOrToken) || null
+  const t = String(aOrToken || "").trim()
+  if (!t) return null
+  const who = createHash("sha256").update("loomy-device-token\0" + t).digest("hex")
+  return `desktop-${who.slice(0, 8)}-${who.slice(8, 12)}-4${who.slice(13, 16)}-8${who.slice(17, 20)}-${who.slice(20, 32)}`
+}
+
+// next 00:20 Beijing (UTC+8) as RFC 3339 ISO string; never local setHours()
+function nextLoomyBj0020Iso(now = Date.now()) {
+  const zone = 8 * 3600_000
+  const day = 24 * 3600_000
+  const bj = new Date(now + zone)
+  let ms = Date.UTC(bj.getUTCFullYear(), bj.getUTCMonth(), bj.getUTCDate(), 16, 20, 0)
+  if (ms <= now) ms += day
+  return new Date(ms).toISOString()
+}
+function loomyCaptchaUntilIso(now = Date.now()) {
+  // earlier of 4 hours later or next Beijing 00:20
+  return new Date(Math.min(now + 4 * 3600_000, Date.parse(nextLoomyBj0020Iso(now)))).toISOString()
+}
+function loomyValidUntilOr(v, fallbackIso) {
+  const t = Date.parse(v || "")
+  return Number.isFinite(t) && t > Date.now() ? new Date(t).toISOString() : fallbackIso
+}
+function loomyRetryAfterUntil(headersOrRes, minMs, now = Date.now()) {
+  const ra = typeof headersOrRes?.headers?.get === "function" ? headersOrRes.headers.get("retry-after") : ""
+  let ms = 0
+  if (ra) {
+    const n = Number(ra)
+    if (Number.isFinite(n) && n >= 0) ms = n * 1000
+    else {
+      const t = Date.parse(ra)
+      if (Number.isFinite(t)) ms = Math.max(0, t - now)
+    }
+  }
+  return new Date(now + Math.max(minMs, ms)).toISOString()
+}
+
+function loomyWorkspaceHeadersV1({ token = "", webSession = "", account = null, withBody = false, method = "GET", extra = {} } = {}) {
   const h = {
     Accept: "application/json",
-    token,
-    Authorization: `Bearer ${token}`,
-    "x-loomy-client": "loomy-desktop/2.0.2",
-    "User-Agent": "loomy-desktop/2.0.2",
+    "X-Loomy-Client": `loomy-desktop/${LOOMY_DESKTOP_VERSION}`,
+    "User-Agent": LOOMY_DESKTOP_UA,
+    "Accept-Language": "zh-CN",
   }
-  if (withBody) h["Content-Type"] = "application/json"
-  return h
+  const ws = webSessionOf(webSession)
+  if (ws) {
+    // Official desktop workspace channel: Cookie only; Authorization/token are
+    // stripped by the official workspace fetch wrapper, so we never send both.
+    h.Cookie = `loomy_web_session=${ws}`
+  } else if (token) {
+    h.token = token
+    h.Authorization = `Bearer ${token}`
+    // keep legacy lowercase alias harmless for token-gw middleware
+    h["x-loomy-client"] = `loomy-desktop/${LOOMY_DESKTOP_VERSION}`
+  }
+  const dev = account ? loomyAccountDeviceId(account) : loomyAccountDeviceId(token)
+  if (dev) h["X-Loomy-Device-ID"] = dev
+  if (method !== "GET" && method !== "HEAD") {
+    h.Origin = webBase().replace(/\/+$/, "")
+    if (withBody) h["Content-Type"] = "application/json"
+  }
+  return { ...h, ...extra }
 }
-async function loomyWorkspaceFetchV1(token, method, path, body) {
+
+function loomyTokenHeadersV1(token, withBody = false) {
+  return loomyWorkspaceHeadersV1({ token, withBody, method: withBody ? "POST" : "GET" })
+}
+
+async function loomyWorkspaceFetchV1(token, method, path, body, { webSession = "", account = null, extraHeaders = {} } = {}) {
   const url = `${webBase().replace(/\/+$/, "")}${path}`
   const r = await fetch(url, {
     method,
-    headers: loomyTokenHeadersV1(token, body !== undefined),
+    headers: loomyWorkspaceHeadersV1({ token, webSession, account, withBody: body !== undefined, method, extra: extraHeaders }),
     ...(body !== undefined ? { body: JSON.stringify(body) } : {}),
     proxy: "",
     redirect: "manual",
@@ -1150,54 +1232,222 @@ async function loomyWorkspaceFetchV1(token, method, path, body) {
   const text = await r.text().catch(() => "")
   let j = null
   try { j = JSON.parse(text) } catch {}
-  const code = String(j?.code || "")
-  return { status: r.status, j, code, text }
+  const code = String(j?.code ?? (typeof j?.error === "object" ? j.error?.code ?? "" : "") ?? "")
+  return { status: r.status, j, code, text, headers: r.headers }
 }
 
-async function runLoomyCheckinV1(token, date) {
-  try {
-    const sum = await loomyWorkspaceFetchV1(token, "GET", "/api/workspace/auth/points-summary")
-    if (sum.status === 401 || sum.status === 403 || ["100002", "UNAUTHENTICATED", "020002"].includes(sum.code)) {
-      return { outcome: "failed", signIn: "expired", message: "Loomy 登录态已失效（token 被拒），请重新登录或粘贴新的 session" }
+// Remember the last Geetest challenge per account so the card's one-click
+// slider action can finish verification and replay the claim.
+const __loomyChallengeMem = new Map()
+function rememberLoomyChallenge(a, cj) {
+  const d = cj?.data && typeof cj.data === "object" ? cj.data : {}
+  const errObj = cj?.error && typeof cj.error === "object" ? cj.error : {}
+  const details = errObj.details && typeof errObj.details === "object" ? errObj.details : d.details || {}
+  const rp = d.rewardProtection?.rewardVerification || d.rewardVerification || cj?.rewardProtection?.rewardVerification || {}
+  const verificationId = [cj?.verificationId, d.verificationId, errObj.verificationId, details.verificationId, rp.verificationId].find((x) => typeof x === "string" && x.trim())
+  const captchaId = [cj?.captchaId, d.captchaId, errObj.captchaId, details.captchaId, rp.captchaId].find((x) => typeof x === "string" && x.trim()) || "e413ccd653dcac337756536bc4d32413"
+  const expiresAt = Number(cj?.expiresAt || d.expiresAt || details.expiresAt || rp.expiresAt) || Date.now() + 10 * 60_000
+  if (verificationId) {
+    __loomyChallengeMem.set(identityOfLoomy(a || { access: cj }), {
+      verificationId: verificationId.trim(),
+      captchaId: String(captchaId).trim(),
+      expiresAt: expiresAt > 1e11 ? expiresAt : expiresAt * 1000,
+      at: Date.now(),
+    })
+  }
+  return { verificationId, captchaId, expiresAt }
+}
+
+function loomyErrorCodesAndText(cj, text) {
+  const errObj = cj?.error && typeof cj.error === "object" ? cj.error : {}
+  const codes = [
+    cj?.code, typeof cj?.error === "string" ? cj.error : errObj.code,
+    cj?.errorCode, cj?.codeStr, errObj.errCode, cj?.data?.code,
+  ].filter((x) => x !== undefined && x !== null && String(x).trim() !== "").map((x) => String(x).trim())
+  const said = webSaid(cj, text) || String(cj?.msg || cj?.error?.message || "").trim()
+  return { codes, said, all: `${codes.join(" ")} ${said}` }
+}
+
+const isLoomyAuthRefused = (status, code, allText) => {
+  // Only a real auth refusal (401 or known auth business codes); a bare 403 is
+  // risk/WAF refusal, NEVER a lapsed sign-in.
+  if (AUTH_CODES.has(String(code || ""))) return true
+  if (String(status) === "401" || String(code) === "401") return true
+  return /UNAUTHENTICATED|SESSION_EXPIRED|INVALID_SESSION/i.test(String(allText || ""))
+}
+
+// One channel attempt (cookie channel when useCookie=true and webSession valid, else token channel).
+// Returns a result object; sets __fallbackToToken=true on 401 so caller can retry once on token channel.
+async function loomyCheckinChannelV1(token, date, webSession, account, useCookie) {
+  const ws = useCookie ? webSessionOf(webSession) : ""
+  const viaLabel = ws ? "网页 Cookie 通道" : "会话 token 通道"
+  const sum = await loomyWorkspaceFetchV1(token, "GET", "/api/workspace/auth/points-summary", undefined, { webSession: ws, account })
+  const sumInfo = loomyErrorCodesAndText(sum.j, sum.text)
+
+  if (sum.status === 401 || isLoomyAuthRefused(sum.status, sum.code, sumInfo.all)) {
+    if (ws && token) return { __fallbackToToken: true }
+    return { outcome: "failed", message: `Loomy 登录态已失效（${viaLabel}预查被拒 401/${sumInfo.said || sum.code}），请重新登录或更新网页会话`, signIn: "expired", until: nextLoomyBj0020Iso() }
+  }
+  if (sum.status === 429) {
+    return { outcome: "failed", message: `Loomy 积分状态预查触发上游限流（HTTP 429）`, until: loomyRetryAfterUntil(sum, 3600_000), signIn: "kept" }
+  }
+  if (sum.status === 403) {
+    return { outcome: "failed", message: `Loomy 积分预查被上游风控/网关拦截（HTTP 403：${sumInfo.said || "无说明"}），非登录失效`, until: new Date(Date.now() + 6 * 3600_000).toISOString(), signIn: "kept" }
+  }
+  if (sum.status === 200 && sum.j?.success === true && sum.j?.data) {
+    const info = sum.j.data.dailyCheckIn || {}
+    const amount = toNum(info.amount) ?? 2000
+    const status = info.status
+    if (status === "claimed" && (!info.businessDate || info.businessDate === date)) {
+      return {
+        outcome: "done", credit: amount,
+        message: `今日已签到：每日赠送 ${amount} 积分（剩余日积分 ${sum.j.data.daily ?? "-"}，永久积分 ${sum.j.data.permanent ?? "-"}）`,
+        until: loomyValidUntilOr(info.resetsAt, nextLoomyBj0020Iso()),
+        signIn: "kept",
+      }
     }
-    if (sum.j?.success === true && sum.j?.data) {
-      const info = sum.j.data.dailyCheckIn || {}
-      const amount = toNum(info.amount) ?? 2000
-      if (info.status === "claimed" && (!info.businessDate || info.businessDate === date)) {
+    if (status === "available" || status === "claimable" || status === "false" || status === false) {
+      const bizDate = info.businessDate || date
+      // Human pacing before a claim (small random gap, avoids burst fingerprints)
+      if (process.env.MAGPIE_LOOMY_NO_HUMAN_DELAY !== "1") await sleep(Math.round(600 + Math.random() * 800))
+      const c = await loomyWorkspaceFetchV1(token, "POST", "/api/workspace/points/daily-check-in", { businessDate: bizDate }, { webSession: ws, account })
+      const cj = c.j || {}
+      const ci = loomyErrorCodesAndText(cj, c.text)
+      const codeSet = new Set(ci.codes)
+      const ch = rememberLoomyChallenge({ access: token, uid: account?.userId || account?.uid || account?.accountId }, cj)
+      const captchaHit = codeSet.has("FREE_REWARD_VERIFICATION_REQUIRED") || codeSet.has("FREE_REWARD_VERIFICATION_INVALID") || /FREE_REWARD_VERIFICATION_REQUIRED/.test(ci.all) || Boolean(ch.verificationId)
+      if (captchaHit) {
         return {
-          outcome: "done", credit: amount,
-          message: `今日已签到：每日赠送 ${amount} 积分（剩余日积分 ${sum.j.data.daily ?? "-"}，永久积分 ${sum.j.data.permanent ?? "-"}）`,
-          ...(info.resetsAt ? { until: info.resetsAt } : {}),
+          outcome: "captcha",
+          message: `每日签到需要完成滑块安全验证（${viaLabel}）：点卡片「滑块验证并补签」可一键弹窗滑完后自动补签，或点「打开该账号浏览器」手动完成。完成滑块前不会再高频重试`,
+          until: loomyCaptchaUntilIso(),
+          signIn: "kept",
         }
       }
-      if (info.status === "available" || info.status === "false" || info.status === "claimable") {
-        const bizDate = info.businessDate || date
-        await sleep(Math.round(800 + Math.random() * 1400))
-        const c = await loomyWorkspaceFetchV1(token, "POST", "/api/workspace/points/daily-check-in", { businessDate: bizDate })
-        const cj = c.j || {}
-        if (cj?.code === "FREE_REWARD_VERIFICATION_REQUIRED" || cj?.verificationId || cj?.captchaId) {
-          return { outcome: "captcha", message: "每日签到需要安全验证（滑块/人机验证），请在 Loomy 客户端或网页手动完成一次（窗口可用卡片「打开该账号浏览器」）" }
-        }
-        if (c.status === 403 || cj?.code === "FREE_REWARD_REJECTED") {
-          const until = new Date(); until.setHours(23, 58, 0, 0)
-          return { outcome: "ineligible", message: `今日免费签到未获上游资格（${cj.error || cj.message || "FREE_REWARD_REJECTED"}），今日不再重复尝试`, until: until.toISOString() }
-        }
-        if (cj?.success === true && cj?.data?.dailyCheckIn?.status === "claimed") {
-          const got = toNum(cj.data.dailyCheckIn.amount) ?? amount
-          return {
-            outcome: "claimed", credit: got,
-            message: `每日签到成功 +${got} 积分`,
-            ...(cj.data.dailyCheckIn.resetsAt ? { until: cj.data.dailyCheckIn.resetsAt } : {}),
-          }
-        }
-        return { outcome: "failed", message: `每日签到未确认：${cj?.error || cj?.message || c.text.slice(0, 120)}` }
+      if (c.status === 401 || (isLoomyAuthRefused(c.status, c.code, ci.all) && !codeSet.has("FREE_REWARD_REJECTED"))) {
+        if (ws && token) return { __fallbackToToken: true }
+        return { outcome: "failed", message: `每日签到时登录态被上游拒绝（401：${ci.said || "会话失效"}），请重新登录`, until: nextLoomyBj0020Iso(), signIn: "expired" }
       }
-      return { outcome: "inactive", message: `当前签到状态：${info.status || "未知"}` }
+      if (c.status === 429) {
+        return { outcome: "failed", message: `每日签到触发上游限流（HTTP 429：${ci.said || "请求过于频繁"}），按退避时间后再试`, until: loomyRetryAfterUntil(c, 3600_000), signIn: "kept" }
+      }
+      if (codeSet.has("DAILY_CHECK_IN_DATE_CHANGED")) {
+        return { outcome: "failed", message: `签到业务日期已切换（DAILY_CHECK_IN_DATE_CHANGED），稍后按新北京日期重试`, until: nextLoomyBj0020Iso(), signIn: "kept" }
+      }
+      if (c.status === 403 || codeSet.has("FREE_REWARD_REJECTED")) {
+        // Risk-control wording vs true ineligibility wording (upstream 403 is
+        // risk/WAF or eligibility, never sign-in expired).
+        const riskWords = /验证|风控|风险|环境|设备异常|设备不可信|DEVICE_EVIDENCE|RISK|RISK_CONTROL|VERIFY|captcha|CAPTCHA|FORBIDDEN_RISK/i.test(ci.all)
+        if (riskWords) {
+          return { outcome: "failed", message: `签到触发上游风控限制（${ci.said || ci.codes.join(",")}），6 小时后再试，不影响登录态`, until: new Date(Date.now() + 6 * 3600_000).toISOString(), signIn: "kept" }
+        }
+        return {
+          outcome: "ineligible",
+          message: `今日签到未获上游资格（${ci.said || ci.codes.join(",") || "FREE_REWARD_REJECTED"}）。部分账号每日积分由系统直接发放，可查看积分余额`,
+          until: nextLoomyBj0020Iso(),
+          signIn: "kept",
+        }
+      }
+      const postStatus = cj?.data?.dailyCheckIn?.status || cj?.data?.status
+      if (cj?.success === true && postStatus === "claimed") {
+        const got = toNum(cj.data?.dailyCheckIn?.amount) ?? amount
+        return {
+          outcome: "claimed", credit: got,
+          message: `每日签到成功 +${got} 积分`,
+          until: loomyValidUntilOr(cj.data?.dailyCheckIn?.resetsAt || info.resetsAt, nextLoomyBj0020Iso()),
+          signIn: "kept",
+        }
+      }
+      if (cj?.success === true && c.status === 200) {
+        // success envelope without explicit status: read back points-summary once to confirm
+        const chk = await loomyWorkspaceFetchV1(token, "GET", "/api/workspace/auth/points-summary", undefined, { webSession: ws, account }).catch(() => null)
+        const ci2 = chk?.j?.data?.dailyCheckIn
+        if (ci2?.status === "claimed") {
+          const got = toNum(ci2.amount) ?? amount
+          return { outcome: "claimed", credit: got, message: `每日签到成功 +${got} 积分（已回查确认）`, until: loomyValidUntilOr(ci2.resetsAt || info.resetsAt, nextLoomyBj0020Iso()), signIn: "kept" }
+        }
+      }
+      return { outcome: "failed", message: `每日签到未确认（${viaLabel}，HTTP ${c.status}）：${ci.said || c.text.slice(0, 100) || "无错误说明"}`, until: new Date(Date.now() + 3600_000).toISOString(), signIn: "kept" }
     }
-    // Fallback to legacy webSession cookie path only when token endpoint unreachable & webSession exists
-    return { outcome: "failed", message: `读取 Loomy 积分状态失败（HTTP ${sum.status}），稍后重试` }
+    // status inactive or unknown: always carry until + signIn kept (never 30-min blind refresh)
+    return {
+      outcome: "inactive",
+      message: `当前签到活动状态：${status || "未知"}（未开放或不在活动人群，部分账号每日积分由系统发放）`,
+      until: loomyValidUntilOr(info.resetsAt, nextLoomyBj0020Iso()),
+      signIn: "kept",
+    }
+  }
+  return { outcome: "failed", message: `读取 Loomy 积分状态失败（${viaLabel}，HTTP ${sum.status}）`, until: new Date(Date.now() + 3600_000).toISOString(), signIn: "kept" }
+}
+
+// webSession -> model session exchange (official desktop endpoint
+// POST /api/workspace/auth/model-session with Cookie, body {}, no Origin).
+// Used ONLY when the account has webSession and its session expires within 24h.
+// Throttled to once per 30min per account, best-effort, never throws.
+const __loomyExchangeAt = new Map()
+async function refreshLoomySessionFromWebSessionV1(a, client) {
+  const ws = webSessionOf(a?.webSession)
+  const exp = Number(a?.expires) || 0
+  if (!ws || !exp || exp - Date.now() > 24 * 3600_000) return a
+  const id = identityOfLoomy(a)
+  const last = __loomyExchangeAt.get(id) || 0
+  if (Date.now() - last < 30 * 60_000) return a
+  __loomyExchangeAt.set(id, Date.now())
+  try {
+    const r = await fetch(`${webBase().replace(/\/+$/, "")}/api/workspace/auth/model-session`, {
+      method: "POST",
+      // Official desktop client sends NO Origin on auth/model-session
+      headers: {
+        Accept: "application/json",
+        "Content-Type": "application/json",
+        "X-Loomy-Client": `loomy-desktop/${LOOMY_DESKTOP_VERSION}`,
+        "User-Agent": LOOMY_DESKTOP_UA,
+        Cookie: `loomy_web_session=${ws}`,
+      },
+      body: "{}",
+      proxy: "",
+      redirect: "manual",
+      signal: AbortSignal.timeout(REQUEST_TIMEOUT),
+    })
+    const j = await r.json().catch(() => null)
+    const newSession = String(j?.session || j?.data?.session || "").trim()
+    if (r.status === 200 && newSession && newSession !== a.access) {
+      const next = {
+        ...a,
+        access: newSession,
+        expires: Number(j?.expiresAt || j?.data?.expiresAt) || Date.now() + SESSION_TTL,
+      }
+      try { await client?.auth?.set?.({ path: { id: ID }, body: next }) } catch {}
+      return next
+    }
+  } catch {}
+  return a
+}
+
+// runLoomyCheckinV1(token, date, webSession?, account?)
+// - Account with webSession: prefers official Cookie channel; falls back to token
+//   channel on Cookie 401 (never double-posts on business 403).
+// - Without webSession: token channel with fixed per-account device header.
+async function runLoomyCheckinV1(token, date, webSession = "", account = null) {
+  // tolerate an options object in 3rd arg
+  if (webSession && typeof webSession === "object") {
+    account = webSession.account || account
+    webSession = webSession.webSession || ""
+  }
+  try {
+    const ws = webSessionOf(webSession)
+    if (ws) {
+      const r1 = await loomyCheckinChannelV1(token, date, ws, account, true)
+      if (r1?.__fallbackToToken) {
+        const r2 = await loomyCheckinChannelV1(token, date, "", account, false)
+        if (r2?.message && !r2.message.includes("通道")) r2.message = `（网页会话已失效，已回退 token 通道）${r2.message}`
+        return r2
+      }
+      return r1
+    }
+    return await loomyCheckinChannelV1(token, date, "", account, false)
   } catch (e) {
-    return { outcome: "failed", message: `每日签到网络异常：${String(e?.message || e).slice(0, 120)}` }
+    return { outcome: "failed", message: `每日签到网络异常：${String(e?.message || e).slice(0, 120)}`, until: new Date(Date.now() + 3600_000).toISOString(), signIn: "kept" }
   }
 }
 
@@ -1232,7 +1482,7 @@ async function runLoomyOnboardingV1(a, { humanDelay = true, manual = false } = {
   }
   const before = await fetchLoomyOnbV1(a.access)
   if (!before.ok) {
-    if (before.status === 401 || before.status === 403 || ["020002", "100002"].includes(before.code)) {
+    if (before.status === 401 || ["020002", "100002"].includes(before.code)) {
       return { ok: false, expired: true, message: "新手任务查询：登录态失效" }
     }
     return { ok: false, message: `新手任务查询失败：${before.message}` }
@@ -1259,7 +1509,7 @@ async function runLoomyOnboardingV1(a, { humanDelay = true, manual = false } = {
     if (humanDelay) await sleep(Math.round((manual ? 2500 : 7000) + Math.random() * (manual ? 4000 : 12000)))
     try {
       const r = await loomyAdFetchV1(a.access, "POST", "/api/v1/onboarding/tasks/complete", { key: t.key })
-      if (r.status === 401 || r.status === 403 || ["020002", "100002"].includes(r.code)) {
+      if (r.status === 401 || ["020002", "100002"].includes(r.code)) {
         return { ok: false, expired: true, message: "新手任务上报返回登录失效" }
       }
     } catch {}
@@ -1314,20 +1564,249 @@ function scheduleLoomyOnboarding(a, immediateManual = false) {
   return true
 }
 
+async function cdpCall(wsUrl, method, params = {}, timeoutMs = 4000) {
+  return new Promise((resolve, reject) => {
+    let done = false
+    let ws
+    const timer = setTimeout(() => { if (!done) { done = true; try { ws?.close() } catch {}; reject(new Error("CDP timeout")) } }, timeoutMs)
+    try { ws = new WebSocket(wsUrl) } catch (e) { clearTimeout(timer); reject(e); return }
+    ws.onopen = () => { try { ws.send(JSON.stringify({ id: 1, method, params })) } catch (e) { clearTimeout(timer); reject(e) } }
+    ws.onmessage = (ev) => {
+      try {
+        const m = JSON.parse(ev.data)
+        if (m.id === 1) { done = true; clearTimeout(timer); try { ws.close() } catch {}; m.error ? reject(new Error(m.error.message)) : resolve(m.result) }
+      } catch {}
+    }
+    ws.onerror = () => { if (!done) { done = true; clearTimeout(timer); reject(new Error("CDP websocket error")) } }
+  })
+}
+async function cdpTargetCall(wsUrl, commands) {
+  return new Promise((resolve) => {
+    let ws
+    let idx = 0
+    const timer = setTimeout(() => { try { ws?.close() } catch {}; resolve() }, 6000)
+    try { ws = new WebSocket(wsUrl) } catch { clearTimeout(timer); resolve(); return }
+    const next = () => {
+      if (idx >= commands.length) { clearTimeout(timer); try { ws.close() } catch {}; resolve(); return }
+      const [method, params] = commands[idx++]
+      try { ws.send(JSON.stringify({ id: idx, method, params })) } catch {}
+    }
+    ws.onopen = next
+    ws.onmessage = () => {}
+    ws.onerror = () => { clearTimeout(timer); resolve() }
+    ws.onclose = () => { clearTimeout(timer); resolve() }
+  })
+}
+
 async function openLoomyBrowserV1(a) {
   const id = identityOfLoomy(a)
   const dir = join(LOOMY_STATE_DIR, "browser", id)
-  const exe = findBrowserV1()
-  if (!exe) return { message: "未找到本机 Chrome / Edge 浏览器，可设置 MAGPIE_LOOMY_BROWSER 指定路径" }
-  mkdirSync(dir, { recursive: true })
+  try { mkdirSync(dir, { recursive: true }) } catch {}
+  const ws = webSessionOf(a?.webSession)
+  const startUrl = "https://loomy.xunfei.cn/"
   try {
-    const child = spawn(exe, [`--user-data-dir=${dir}`, "--no-first-run", "--no-default-browser-check", "https://loomy.xunfei.cn/"], { detached: true, stdio: "ignore", windowsHide: false })
-    child.unref()
-    return { message: "已为该账号打开独立浏览器窗口（隔离 profile，不与其他账号串登录态）" }
+    // Reuse package's isolated Chrome launcher (remote debugging enabled, per-account
+    // persistent user-data-dir, AutomationControlled disabled).
+    const mod = await import("./chrome-login.mjs")
+    const win = await mod.launchChromeWindow({
+      startUrl: "about:blank",
+      namespace: "loomy",
+      profileDir: dir,
+      keepProfile: true,
+    })
+    // Inject the account's loomy_web_session cookie into THIS profile via CDP,
+    // then navigate to Loomy so the window really opens logged in.
+    let injected = false
+    if (win?.port) {
+      const base = `http://127.0.0.1:${win.port}`
+      let targets = null
+      for (let i = 0; i < 20; i++) {
+        try {
+          const r = await fetch(`${base}/json/list`, { signal: AbortSignal.timeout(1200) })
+          targets = await r.json()
+          if (Array.isArray(targets) && targets.length) break
+        } catch {}
+        await sleep(400)
+      }
+      const pageT = (targets || []).find((t) => t.type === "page" && t.webSocketDebuggerUrl) || (targets || [])[0]
+      if (pageT?.webSocketDebuggerUrl) {
+        if (ws) {
+          await cdpTargetCall(pageT.webSocketDebuggerUrl, [
+            ["Network.enable", {}],
+            ["Network.setCookie", { name: "loomy_web_session", value: ws, domain: ".xunfei.cn", path: "/", secure: true, httpOnly: true, sameSite: "Lax" }],
+            ["Network.setCookie", { name: "loomy_web_session", value: ws, domain: "loomy.xunfei.cn", path: "/", secure: true, httpOnly: true, sameSite: "Lax" }],
+            ["Page.enable", {}],
+            ["Page.navigate", { url: startUrl }],
+          ])
+          injected = true
+        } else {
+          await cdpTargetCall(pageT.webSocketDebuggerUrl, [["Page.navigate", { url: startUrl }]])
+        }
+      }
+    }
+    if (!injected) {
+      // Fallback: if CDP attach failed, spawn once more on the same profile URL so user still lands on site
+      const exe = findBrowserV1()
+      if (exe) {
+        try {
+          const child = spawn(exe, [`--user-data-dir=${dir}`, "--no-first-run", "--no-default-browser-check", startUrl], { detached: true, stdio: "ignore", windowsHide: false })
+          child.unref()
+        } catch {}
+      }
+    }
+    return {
+      message: ws
+        ? (injected ? "已打开该账号专属独立 Chrome 窗口，并已注入 loomy_web_session 登录 Cookie（直接刷新即为登录态，可在页面内完成滑块/签到）" : "已为该账号打开独立 Chrome 窗口（专属 profile），请确认 Cookie 登录态后完成滑块")
+        : "已为该账号打开专属独立 Chrome 窗口。注意：该账号未保存网页会话 loomy_web_session，无法直接注入网页 Cookie；请在窗口内用短信登录 Loomy 后手动完成滑块签到（登录态保留在此账号专属 profile，下次直接打开）",
+      signIn: "kept",
+    }
   } catch (e) {
-    return { message: "打开浏览器失败：" + String(e?.message || e) }
+    return { message: "打开浏览器失败：" + String(e?.message || e), signIn: "kept" }
   }
 }
+
+// One-click human slider -> /points/reward-verification/verify -> replay daily-check-in
+// with X-Loomy-Reward-Verification. Never auto-solves Geetest; opens a local page
+// loading Geetest v4 gt4.js bound to a button for the user to slide by hand.
+async function runLoomySliderActionV1(a, openBrowserWindow = true) {
+  const id = identityOfLoomy(a)
+  const ch = __loomyChallengeMem.get(id)
+  if (!ch?.verificationId) return { message: "当前没有待完成的签到滑块验证单（verificationId 不存在或已随进程清理）。请先点一次「立即签到」获取最新验证单，或直接点「打开该账号浏览器」手动签到。" }
+  if (ch.expiresAt && ch.expiresAt < Date.now()) return { message: "上一次滑块验证单已过期，请重新点一次「立即签到」刷新验证单后再打开滑块窗口。" }
+  const http = await import("node:http")
+  const ws = webSessionOf(a.webSession)
+  const cookieHeader = ws ? `loomy_web_session=${ws}` : ""
+  const verifyHeaders = {
+    Accept: "application/json",
+    "Content-Type": "application/json",
+    "X-Loomy-Client": `loomy-desktop/${LOOMY_DESKTOP_VERSION}`,
+    "User-Agent": LOOMY_DESKTOP_UA,
+    Origin: webBase().replace(/\/+$/, ""),
+  }
+  if (cookieHeader) verifyHeaders.Cookie = cookieHeader
+  else {
+    verifyHeaders.token = a.access
+    verifyHeaders.Authorization = `Bearer ${a.access}`
+  }
+
+  return new Promise((resolve) => {
+    let finished = false
+    const doneOnce = (obj) => {
+      if (finished) return
+      finished = true
+      try { server.close() } catch {}
+      resolve(obj)
+    }
+    const html = `<!doctype html><html><head><meta charset="utf-8"><title>Loomy 签到滑块验证</title>
+<script src="https://static.geetest.com/v4/gt4.js"></script></head>
+<body style="font-family:system-ui,sans-serif;padding:32px;text-align:center">
+<h3>Loomy 每日签到安全验证</h3>
+<p>请点击下方按钮完成滑块，验证通过后窗口会自动提交并补签，可随后关闭本页。</p>
+<button id="btn" style="font-size:18px;padding:12px 36px">点击完成安全验证</button>
+<pre id="st"></pre>
+<script>
+const st = document.getElementById('st');
+initGeetest4({ captchaId: ${JSON.stringify(ch.captchaId)}, product: 'bind', language: 'zho', https: true }, function(captcha) {
+  captcha.appendTo(document.body);
+  document.getElementById('btn').onclick = () => captcha.showBox();
+  captcha.onSuccess(function() {
+    st.textContent = '滑块通过，正在提交验证…';
+    const r = Object.assign({}, captcha.getValidate());
+    fetch('/done', { method: 'POST', headers: {'Content-Type':'application/json'}, body: JSON.stringify(r) })
+      .then(x => x.json()).then(j => { st.textContent = j.message || '完成，可关闭窗口'; })
+      .catch(e => { st.textContent = '提交异常: ' + e; });
+  });
+});
+</script></body></html>`
+    const server = http.createServer(async (req, res) => {
+      if (req.method === "GET") {
+        res.writeHead(200, { "content-type": "text/html; charset=utf-8" })
+        res.end(html)
+        return
+      }
+      if (req.method === "POST" && req.url === "/done") {
+        let raw = ""
+        req.on("data", (c) => { raw += c; if (raw.length > 65536) req.destroy() })
+        req.on("end", async () => {
+          let m = {}
+          try { m = JSON.parse(raw) } catch {}
+          try {
+            const vr = await fetch(`${webBase().replace(/\/+$/, "")}/api/workspace/points/reward-verification/verify`, {
+              method: "POST",
+              headers: verifyHeaders,
+              body: JSON.stringify({
+                verificationId: ch.verificationId,
+                lot_number: String(m.lot_number ?? ""),
+                captcha_output: String(m.captcha_output ?? ""),
+                pass_token: String(m.pass_token ?? ""),
+                gen_time: String(m.gen_time ?? ""),
+              }),
+              proxy: "",
+              redirect: "manual",
+              signal: AbortSignal.timeout(REQUEST_TIMEOUT),
+            })
+            const vt = await vr.text().catch(() => "")
+            let vj = null
+            try { vj = JSON.parse(vt) } catch {}
+            if (vr.status !== 200 || (vj && vj.success === false && !String(vj.code || "").includes("ALREADY"))) {
+              const msg = `验证提交未通过（HTTP ${vr.status}：${webSaid(vj, vt)}）`
+              res.writeHead(200, { "content-type": "application/json" })
+              res.end(JSON.stringify({ message: msg }))
+              doneOnce({ message: msg })
+              return
+            }
+            const ck = await runLoomyCheckinReplayWithVerificationV1(a, ch.verificationId)
+            res.writeHead(200, { "content-type": "application/json" })
+            res.end(JSON.stringify({ message: ck.message }))
+            doneOnce({ message: `滑块验证完成：${ck.message}`, outcome: ck.outcome, ...(ck.credit ? { credit: ck.credit } : {}), signIn: "kept" })
+          } catch (e) {
+            const msg = "验证提交异常：" + String(e?.message || e)
+            try { res.writeHead(200, { "content-type": "application/json" }); res.end(JSON.stringify({ message: msg })) } catch {}
+            doneOnce({ message: msg })
+          }
+        })
+        return
+      }
+      res.writeHead(404); res.end()
+    })
+    server.listen(0, "127.0.0.1", async () => {
+      const port = server.address()?.port
+      const url = `http://127.0.0.1:${port}/`
+      if (openBrowserWindow) {
+        try {
+          const mod = await import("./chrome-login.mjs")
+          await mod.launchChromeWindow({ startUrl: url, namespace: "loomy-verify", profileDir: join(LOOMY_STATE_DIR, "browser", id), keepProfile: true })
+        } catch {
+          const exe = findBrowserV1()
+          if (exe) try { const c = spawn(exe, [url], { detached: true, stdio: "ignore" }); c.unref() } catch {}
+        }
+      }
+      const to = setTimeout(() => doneOnce({ message: "滑块窗口已打开，但 3 分钟内未完成滑块（窗口若仍在可继续滑；也可稍后重新点击「滑块验证并补签」或手动签到）" }), 180_000)
+      if (typeof to.unref === "function") to.unref()
+    })
+  })
+}
+
+async function runLoomyCheckinReplayWithVerificationV1(a, verificationId) {
+  const date = businessDate()
+  const ws = webSessionOf(a.webSession)
+  const extra = { "X-Loomy-Reward-Verification": verificationId }
+  const r = await loomyWorkspaceFetchV1(a.access, "POST", "/api/workspace/points/daily-check-in", { businessDate: date }, { webSession: ws, account: a, extraHeaders: extra })
+  const cj = r.j || {}
+  if (cj?.success === true && (cj?.data?.dailyCheckIn?.status === "claimed" || cj?.data?.status === "claimed")) {
+    const got = toNum(cj.data?.dailyCheckIn?.amount ?? cj.data?.amount) ?? 2000
+    return { outcome: "claimed", credit: got, message: `补签成功 +${got} 积分` }
+  }
+  // confirm via readback
+  const sum = await loomyWorkspaceFetchV1(a.access, "GET", "/api/workspace/auth/points-summary", undefined, { webSession: ws, account: a }).catch(() => null)
+  if (sum?.j?.data?.dailyCheckIn?.status === "claimed") {
+    const got = toNum(sum.j.data.dailyCheckIn.amount) ?? 2000
+    return { outcome: "done", credit: got, message: `今日已签到（${got} 积分已入账）` }
+  }
+  const ci = loomyErrorCodesAndText(cj, r.text)
+  return { outcome: "failed", message: `重放签到未确认（HTTP ${r.status}）：${ci.said || ci.codes.join(",") || "请稍后再试"}` }
+}
+
 function findBrowserV1() {
   if (process.env.MAGPIE_LOOMY_BROWSER && existsSync(process.env.MAGPIE_LOOMY_BROWSER)) return process.env.MAGPIE_LOOMY_BROWSER
   const cands = [
@@ -1487,8 +1966,7 @@ export async function LoomyAuthPlugin({ client } = {}) {
     },
   })
 
-  return {
-    auth: {
+  const authHooks = {
       provider: ID,
       // Loomy has no renewal: its own client (0.9.39), web app and every
       // port of it (agent2api, magpie-providers-hub) only sign in again. A
@@ -1525,10 +2003,7 @@ export async function LoomyAuthPlugin({ client } = {}) {
             return errorResponse(502, e?.message ?? String(e))
           }
           if (res.status === 401 || res.status === 403) return deniedStatus(res, now)
-          if (!res.ok) {
-            const raw = await res.text().catch(() => "")
-            return errorResponse(res.status, `Loomy 上游返回 ${res.status}: ${raw.slice(0, 4096) || "无错误说明"}`)
-          }
+          if (!res.ok) return upstreamErrorPassthrough(res, `Loomy 上游返回 ${res.status}`)
           return businessRefusal(res, now)
         }
         // videos at the same gateway, as Loomy 2.0's video tool asks for
@@ -1562,10 +2037,7 @@ export async function LoomyAuthPlugin({ client } = {}) {
           if (got instanceof Response) return got
           const { res, now } = got
           if (res.status === 401 || res.status === 403) return deniedStatus(res, now)
-          if (!res.ok) {
-            const raw = await res.text().catch(() => "")
-            return errorResponse(res.status, `Loomy 视频服务返回 ${res.status}: ${raw.slice(0, 4096) || "无错误说明"}`)
-          }
+          if (!res.ok) return upstreamErrorPassthrough(res, `Loomy 视频服务返回 ${res.status}`)
           const checked = await businessRefusal(res, now)
           if (checked.status !== 200) return checked
           let task
@@ -1691,7 +2163,7 @@ export async function LoomyAuthPlugin({ client } = {}) {
               if (refusal) return refusal
               const capped = bodyCapRefusal(res.status, raw, sent)
               if (capped) return capped
-              return errorResponse(res.status, `Loomy 上游返回 ${res.status}: ${raw.slice(0, 4096) || "无错误说明"}`)
+              return upstreamErrorPassthrough(res, `Loomy 上游返回 ${res.status}`, refusal || capped ? null : raw)
             }
             // the answer streams through as it came (OpenAI-shaped); a 200
             // that is a refusal in the vendor's envelope is said as one
@@ -1704,6 +2176,7 @@ export async function LoomyAuthPlugin({ client } = {}) {
         try {
           a = await getAuth()
           if (a?.type !== "oauth") return { error: "not signed in", signIn: "kept" }
+          a = await refreshLoomySessionFromWebSessionV1(a, client)
           const payload = await tokenRequest("GET", "/api/v2/points/records?pageNo=1&pageSize=1&direction=debit&granularity=chat", a.access)
           const code = codeOf(payload)
           if (AUTH_CODES.has(code)) return { error: lapsedText(a, messageOf(payload) || `code=${code}`), signIn: "expired" }
@@ -1759,9 +2232,13 @@ export async function LoomyAuthPlugin({ client } = {}) {
           // no `signIn` on a clean read: that absence is how magpie takes an
           // expired mark back off the account (Loomy has no renewal, so a
           // "kept" here would leave a transient 401's lapse on forever)
+          const expMs = Number(a.expires) || 0
+          const soonText = expMs > 0 && expMs - Date.now() < 3 * 86400_000
+            ? `提醒：模型 session 将于 ${new Date(expMs + 8 * 3600_000).toISOString().slice(0, 16).replace("T", " ")}（北京）前后到期，Loomy 无 OAuth 刷新，请届时重新登录${a.webSession ? "（已配置网页会话，临期会自动尝试续期）" : "或补充网页会话"}`
+            : undefined
           return {
-            plan: NAME, user: a.name || a.accountId, windows, signIn: "kept",
-            actions: [{ id: "checkin", label: "立即签到" }, { id: "onboarding", label: "领新手任务积分" }, { id: "open_browser", label: "打开该账号浏览器" }],
+            plan: NAME, ...(soonText ? { balance: soonText } : {}), user: a.name || a.accountId, windows, signIn: "kept",
+            actions: [{ id: "checkin", label: "立即签到" }, { id: "onboarding", label: "领新手任务积分" }, { id: "open_browser", label: "打开该账号浏览器" }, { id: "verify_slider", label: "滑块验证并补签" }],
           }
         } catch (e) {
           if (e?.signIn === "expired") return { error: lapsedText(a, e.message), signIn: "expired" }
@@ -1783,14 +2260,15 @@ export async function LoomyAuthPlugin({ client } = {}) {
       // "claimed" with a credit this call can't be shown to have given
       // local patch: magpie-plugin-loomy enhancement v1 (token-native checkin 2000 + onboarding tasks + open browser)
       async checkin(getAuth, options = {}) {
-        let a = await getAuth()
-        if (a?.type !== "oauth" || !a.access) throw new SignedOut("Loomy：未登录")
+        let a
+        try { a = await getAuth() } catch (e) { return { outcome: "failed", message: `读取账号凭证异常：${e?.message || e}`, until: new Date(Date.now() + 3600_000).toISOString(), signIn: "kept" } }
+        if (a?.type !== "oauth" || !a.access) return { outcome: "failed", message: "Loomy 未登录或缺少 session", until: nextLoomyBj0020Iso(), signIn: "expired" }
         // Shared account lock across host/background so manual + scheduled never double-claim
         const lockRel = acquireLoomyLock(identityOfLoomy(a))
-        if (!lockRel) return { outcome: "failed", message: "该账号 Loomy 任务正在执行中，请稍后再试", signIn: "kept" }
+        if (!lockRel) return { outcome: "failed", message: "该账号 Loomy 签到任务正在执行中（锁冲突），15 分钟后再试", until: new Date(Date.now() + 15 * 60_000).toISOString(), signIn: "kept" }
         try {
           const date = businessDate()
-          const res = await runLoomyCheckinV1(a.access, date)
+          const res = await runLoomyCheckinV1(a.access, date, a.webSession || "", a)
           // schedule onboarding tasks asynchronously after successful/confirmed check-in (never block host checkin reply)
           if (res.outcome === "claimed" || res.outcome === "done") {
             try { scheduleLoomyOnboarding(a, false) } catch {}
@@ -1801,10 +2279,16 @@ export async function LoomyAuthPlugin({ client } = {}) {
         }
       },
       async action(getAuth, provider, { id } = {}) {
+        if (id === "checkin") return authHooks.checkin(getAuth, {})
         if (id === "open_browser") {
           const a = await getAuth()
           if (!a?.access) return { message: "该账号没有登录态", signIn: "expired" }
           return openLoomyBrowserV1(a)
+        }
+        if (id === "verify_slider") {
+          const a = await getAuth()
+          if (!a?.access) return { message: "该账号未登录", signIn: "expired" }
+          return runLoomySliderActionV1(a, true)
         }
         if (id !== "onboarding" && id !== "tasks") return { message: `未知操作：${id || ""}` }
         const a = await getAuth()
@@ -1860,7 +2344,9 @@ export async function LoomyAuthPlugin({ client } = {}) {
         return results
       },
       methods,
-    },
+  }
+  return {
+    auth: authHooks,
     async config(config) {
       config.provider ??= {}
       const was = config.provider[ID] ?? {}
@@ -1919,6 +2405,8 @@ function fellBack(models) {
 // for tests
 export const _internal = {
   runLoomyCheckinV1, runLoomyOnboardingV1, scheduleLoomyOnboarding, identityOfLoomy, openLoomyBrowserV1,
+  loomyWorkspaceHeadersV1, loomyAccountDeviceId, nextLoomyBj0020Iso, loomyCaptchaUntilIso, runLoomySliderActionV1, refreshLoomySessionFromWebSessionV1,
+  acquireLoomyLock,
   retryableRefusal,
   bodyCapRefusal,
   vendorSaid,
