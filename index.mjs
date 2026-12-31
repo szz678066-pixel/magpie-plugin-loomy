@@ -245,18 +245,24 @@ const NO_WEB_SESSION =
 // so the total names no reset: smart routing puts an account whose reset
 // does lose credits first (plugins#1153). Used up, it names midnight, when
 // it is back. null with neither wallet told.
+const fmtPoints = (n) => {
+  const num = Number(n)
+  if (!Number.isFinite(num)) return String(n)
+  return num.toLocaleString("zh-CN", { maximumFractionDigits: 2 })
+}
+
 function totalOf(dailyWallet, dailyLeft, permanent) {
   if (dailyLeft == null && permanent == null) return null
   const spent = dailyWallet?.amount ?? 0
-  const left = Math.max(0, dailyLeft ?? 0) + Math.max(0, permanent ?? 0)
+  const left = Math.round((Math.max(0, dailyLeft ?? 0) + Math.max(0, permanent ?? 0)) * 100) / 100
   const limit = spent + left
   const w = {
     name: "积分合计",
     used: limit > 0 ? (100 * spent) / limit : 100,
-    display: `${left} credits left`,
+    display: `共 ${fmtPoints(left)} 积分`,
     amount: spent,
     limit,
-    unit: "credits",
+    unit: "积分",
   }
   if (dailyWallet) {
     // no span either: magpie reads a window with a span and no reset as
@@ -2181,7 +2187,7 @@ export async function LoomyAuthPlugin({ client } = {}) {
           const code = codeOf(payload)
           if (AUTH_CODES.has(code)) return { error: lapsedText(a, messageOf(payload) || `code=${code}`), signIn: "expired" }
           if (code !== OK) return { error: `积分查询失败：${messageOf(payload) || `code=${code}`}`, signIn: "kept" }
-          const data = payload?.data?.data ?? payload?.data ?? {}
+          const data = (payload?.data?.data && typeof payload.data.data === "object" && !Array.isArray(payload.data.data)) ? payload.data.data : (payload?.data ?? {})
           const daily = toNum(data.dailyBalance)
           const permanent = toNum(data.balance)
           // this endpoint is a records list, so a reply without the balance
@@ -2206,16 +2212,17 @@ export async function LoomyAuthPlugin({ client } = {}) {
           // count and as what was left, a percentage cap read 800 spent as
           // 800% and an amount cap compared the credits left with the cap
           const dailySpent = dailyLimit != null && dailyRemaining != null ? Math.min(dailyLimit, Math.max(0, dailyLimit - dailyRemaining)) : null
+          const dailyLeft = dailyRemaining != null ? dailyRemaining : daily
           const dailyWallet =
             dailyLimit != null && dailyRemaining != null
-              ? { name: "每日赠送积分", used: dailyLimit > 0 ? (100 * dailySpent) / dailyLimit : 0, amount: dailySpent, limit: dailyLimit, unit: "credits", resetsAt: beijingMidnight(), span: 86400 }
-              : daily != null
-                ? { name: "每日赠送积分", used: 0, display: `${daily} credits` }
+              ? { name: "每日赠送积分", used: dailyLimit > 0 ? (100 * dailySpent) / dailyLimit : 0, amount: dailySpent, limit: dailyLimit, unit: "积分", display: `剩余 ${fmtPoints(dailyLeft)} 积分`, resetsAt: beijingMidnight(), span: 86400 }
+              : dailyLeft != null
+                ? { name: "每日赠送积分", used: null, amount: dailyLeft, display: `剩余 ${fmtPoints(dailyLeft)} 积分`, unit: "积分" }
                 : null
           // the permanent wallet comes back as a balance alone, with no
           // total and nothing spent, so on its own there is no share or
           // spent amount a cap could read
-          const permanentWallet = permanent != null ? { name: "永久积分", used: 0, display: `${permanent} credits` } : null
+          const permanentWallet = permanent != null ? { name: "永久积分", used: null, amount: permanent, display: `剩余 ${fmtPoints(permanent)} 积分`, unit: "积分" } : null
           const windows = [...(dailyWallet ? [dailyWallet] : []), ...(permanentWallet ? [permanentWallet] : [])]
           // A request draws the daily credits first and the permanent ones
           // after, so the account stops only when both are gone (gocccy0 on
@@ -2224,20 +2231,33 @@ export async function LoomyAuthPlugin({ client } = {}) {
           // left routing nothing to read. So routing reads one window, the two
           // added up (totalOf), and the two wallets are shown beside it, set
           // aside, as WorkBuddy's plan and extra credits are.
-          const total = totalOf(dailyWallet, dailyLimit != null && dailyRemaining != null ? dailyRemaining : daily, permanent)
+          const total = totalOf(dailyWallet, dailyLeft, permanent)
           if (total) {
             for (const w of windows) w.aside = true
             windows.unshift(total)
           }
-          // no `signIn` on a clean read: that absence is how magpie takes an
-          // expired mark back off the account (Loomy has no renewal, so a
-          // "kept" here would leave a transient 401's lapse on forever)
+          // Session expiry note: `expires` is the client's initial 14-day window
+          // (or a refreshed session's expiry), never trusted ahead of the live
+          // balance read that just succeeded. Past dates must not be formatted
+          // as "将于 … 到期"; only a genuinely upcoming expiry within 3 days
+          // is mentioned, and points stay in `balance` regardless.
           const expMs = Number(a.expires) || 0
-          const soonText = expMs > 0 && expMs - Date.now() < 3 * 86400_000
-            ? `提醒：模型 session 将于 ${new Date(expMs + 8 * 3600_000).toISOString().slice(0, 16).replace("T", " ")}（北京）前后到期，Loomy 无 OAuth 刷新，请届时重新登录${a.webSession ? "（已配置网页会话，临期会自动尝试续期）" : "或补充网页会话"}`
-            : undefined
+          let sessionNote = ""
+          if (expMs > Date.now() && expMs - Date.now() <= 3 * 86400_000) {
+            const bj = new Date(expMs + 8 * 3600_000).toISOString().slice(0, 16).replace("T", " ")
+            sessionNote = `模型会话有效期至 ${bj}（北京）`
+          }
+          const parts = []
+          if (dailyLeft != null || permanent != null) {
+            const seg = []
+            if (dailyLeft != null) seg.push(`每日赠送 ${fmtPoints(dailyLeft)}`)
+            if (permanent != null) seg.push(`永久 ${fmtPoints(permanent)}`)
+            const totalLeft = (Math.max(0, dailyLeft ?? 0) + Math.max(0, permanent ?? 0))
+            parts.push(`剩余积分 ${fmtPoints(totalLeft)}（${seg.join(" · ")}）`)
+          }
+          if (sessionNote) parts.push(sessionNote)
           return {
-            plan: NAME, ...(soonText ? { balance: soonText } : {}), user: a.name || a.accountId, windows, signIn: "kept",
+            plan: NAME, ...(parts.length ? { balance: parts.join("；") } : {}), user: a.name || a.accountId, windows, signIn: "kept",
             actions: [{ id: "checkin", label: "立即签到" }, { id: "onboarding", label: "领新手任务积分" }, { id: "open_browser", label: "打开该账号浏览器" }, { id: "verify_slider", label: "滑块验证并补签" }],
           }
         } catch (e) {
