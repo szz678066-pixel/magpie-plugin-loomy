@@ -253,25 +253,16 @@ const fmtPoints = (n) => {
 
 function totalOf(dailyWallet, dailyLeft, permanent) {
   if (dailyLeft == null && permanent == null) return null
-  const spent = dailyWallet?.amount ?? 0
+  // 钱包余额口径：金额是「剩余多少积分」，绝不和「已用量」混算（此前把剩余 2000 当已用去凑 limit=14544，
+  // 导致「已用 13.75% / 2000」与「共 12,544」自相矛盾）。
+  // 与 workbuddy 等钱包展示一致：balance + balanceText，不画误导性的用量条。
   const left = Math.round((Math.max(0, dailyLeft ?? 0) + Math.max(0, permanent ?? 0)) * 100) / 100
-  const limit = spent + left
   const w = {
-    name: "积分合计",
-    used: limit > 0 ? (100 * spent) / limit : 100,
-    display: `共 ${fmtPoints(left)} 积分`,
-    amount: spent,
-    limit,
+    name: "可用积分合计",
+    balance: left,
+    balanceText: `剩余 ${fmtPoints(left)} 积分`,
     unit: "积分",
-  }
-  if (dailyWallet) {
-    // no span either: magpie reads a window with a span and no reset as
-    // renewing a span from now, which would rank it again
-    if (dailyLeft > 0 || left === 0) {
-      w.resetsAt = beijingMidnight()
-      if (dailyWallet.span) w.span = dailyWallet.span
-    }
-    if (dailyLeft > 0) Object.assign(w, { runsOutAt: w.resetsAt, runsOut: dailyLeft })
+    display: `剩余 ${fmtPoints(left)} 积分`,
   }
   return w
 }
