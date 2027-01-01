@@ -80,15 +80,15 @@ function lapsedText(a, said) {
 // /images/generations, #609). The live list replaces or extends this —
 // entries here only make the picker usable before the first sign-in.
 const STATIC_MODELS = {
-  "DeepSeek-V4.1-Flash": { name: "DeepSeek V4.1 Flash (x2.0)", limit: { context: 1_048_576, output: 384_000 } },
-  "deepseek-v4-flash-0731": { name: "DeepSeek V4 Flash 0731 (x3.0)", limit: { context: 1_048_576, output: 384_000 } },
-  "MiniMax-M3": { name: "MiniMax M3 (x4.0)", limit: { context: 1_048_576, output: 512_000 } },
+  "DeepSeek-V4.1-Flash": { name: "DeepSeek V4.1 Flash (x2.0)", limit: { context: 200_000, output: 384_000 } },
+  "deepseek-v4-flash-0731": { name: "DeepSeek V4 Flash 0731 (x3.0)", limit: { context: 200_000, output: 384_000 } },
+  "MiniMax-M3": { name: "MiniMax M3 (x4.0)", limit: { context: 200_000, output: 512_000 } },
   "Kimi-k2.6": { name: "Kimi k2.6 (x6.5)", limit: { context: 262_144, output: 65_536 } },
-  "qwen-3.8-max": { name: "Qwen 3.8 Max (x12.0)", limit: { context: 1_000_000, output: 65_536 } },
-  "GLM-5.3-Flash": { name: "GLM 5.3 Flash (x0.8)", limit: { context: 1_048_576, output: 131_072 } },
-  "qwen3.8-flash": { name: "qwen 3.8 flash (x0.8)", limit: { context: 1_000_000, output: 131_072 } },
-  "spark-x": { name: "Spark-X2.5 (限时免费) (x0.0)", limit: { context: 1_048_576, output: 65_536 } },
-  "mimo-v2.5": { name: "MiMo V2.5 (x3.3)", limit: { context: 1_048_576, output: 131_072 } },
+  "qwen-3.8-max": { name: "Qwen 3.8 Max (x12.0)", limit: { context: 200_000, output: 65_536 } },
+  "GLM-5.3-Flash": { name: "GLM 5.3 Flash (x0.8)", limit: { context: 200_000, output: 131_072 } },
+  "qwen3.8-flash": { name: "qwen 3.8 flash (x0.8)", limit: { context: 200_000, output: 131_072 } },
+  "spark-x": { name: "Spark-X2.5 (限时免费) (x0.0)", limit: { context: 200_000, output: 65_536 } },
+  "mimo-v2.5": { name: "MiMo V2.5 (x3.3)", limit: { context: 200_000, output: 131_072 } },
   auto: { name: "自动 · 均衡" },
 }
 
@@ -831,6 +831,410 @@ function splitRateSuffix(name) {
   }
   return { name: trimmed, rate: undefined }
 }
+// ── local usage guard: non-zero, realistic usage on chat responses ──────────
+const __usageGuard = (() => {
+  const num = (v) => {
+    const n = typeof v === "number" ? v : typeof v === "string" && v.trim() !== "" ? Number(v) : NaN;
+    return Number.isFinite(n) ? n : 0;
+  };
+  function estTokens(text) {
+    const s = String(text ?? "");
+    let cjk = 0, other = 0;
+    for (let i = 0; i < s.length; i++) {
+      if (s.charCodeAt(i) >= 0x2E80) cjk += 1;
+      else other += 1;
+    }
+    return Math.max(1, cjk + Math.ceil(other / 4));
+  }
+  function pushText(out, v) {
+    if (typeof v === "string") out.push(v);
+    else if (Array.isArray(v)) { for (const item of v) pushText(out, item); }
+    else if (v && typeof v === "object") {
+      if (typeof v.text === "string") out.push(v.text);
+      else if (v.content !== undefined) pushText(out, v.content);
+    }
+  }
+  function measureInput(body) {
+    const b = body && typeof body === "object" ? body : {};
+    const parts = [];
+    if (Array.isArray(b.messages)) {
+      for (const m of b.messages) {
+        if (!m || typeof m !== "object") continue;
+        pushText(parts, m.content);
+        if (Array.isArray(m.tool_calls)) {
+          for (const tc of m.tool_calls) {
+            if (tc && tc.function && tc.function.name) parts.push(String(tc.function.name));
+            if (tc && tc.function && tc.function.arguments) parts.push(String(tc.function.arguments));
+          }
+        }
+      }
+    }
+    if (b.system !== undefined) pushText(parts, b.system);
+    if (b.instructions !== undefined) pushText(parts, b.instructions);
+    if (typeof b.input === "string") parts.push(b.input);
+    else if (Array.isArray(b.input)) {
+      for (const item of b.input) {
+        if (typeof item === "string") parts.push(item);
+        else if (item && typeof item === "object") pushText(parts, item.content !== undefined ? item.content : item.text);
+      }
+    }
+    let toolsText = "";
+    if (b.tools !== undefined) { try { toolsText = JSON.stringify(b.tools) || ""; } catch {} }
+    const combined = parts.join("\n") + (toolsText ? "\n" + toolsText : "");
+    const chars = combined.length;
+    return { chars, est: estTokens(combined), threshold: chars / 8 };
+  }
+  const outTextOf = (delta) => {
+    if (!delta || typeof delta !== "object") return "";
+    let s = "";
+    if (typeof delta.content === "string") s += delta.content;
+    else if (Array.isArray(delta.content)) { for (const p of delta.content) if (p && typeof p.text === "string") s += p.text; }
+    if (typeof delta.reasoning_content === "string") s += delta.reasoning_content;
+    if (typeof delta.reasoning === "string") s += delta.reasoning;
+    if (Array.isArray(delta.tool_calls)) {
+      for (const tc of delta.tool_calls) {
+        if (tc && tc.function) {
+          if (typeof tc.function.arguments === "string") s += tc.function.arguments;
+          if (typeof tc.function.name === "string") s += tc.function.name;
+        }
+      }
+    }
+    return s;
+  };
+  function makeCalc(inputInfo) {
+    let realPrompt = 0;
+    let realCached = 0;
+    let realCompletion = 0;
+    let outCharsText = "";
+    const noteUsage = (u) => {
+      if (!u || typeof u !== "object") return;
+      const p = num(u.prompt_tokens) || (num(u.input_tokens) + num(u.cache_read_input_tokens) + num(u.cache_creation_input_tokens));
+      if (p > 0) realPrompt = p;
+      const cr = num(u.cache_read_input_tokens) || num(u.prompt_tokens_details && u.prompt_tokens_details.cached_tokens) || num(u.cached_tokens);
+      if (cr > 0) realCached = cr;
+      const c = num(u.completion_tokens) || num(u.output_tokens);
+      if (c > 0) realCompletion = c;
+    };
+    const noteOutput = (t) => { if (t) outCharsText += t; };
+    const isPlausible = (p) => p > 0 && (inputInfo.threshold <= 0 || p >= inputInfo.threshold);
+    const promptTokens = (u) => {
+      const uPrompt = num(u && u.prompt_tokens);
+      const cached = num(u && u.prompt_tokens_details && u.prompt_tokens_details.cached_tokens) || num(u && u.cached_tokens) || realCached;
+      const goodReal = isPlausible(realPrompt) ? realPrompt : 0;
+      let p = uPrompt > 0 ? uPrompt : goodReal;
+      if (!isPlausible(p)) p = Math.max(uPrompt, goodReal, inputInfo.est, 1);
+      if (p < cached) p = cached;
+      return Math.max(1, Math.round(p));
+    };
+    const completionTokens = (u, fallbackObj) => {
+      const uComp = num(u && u.completion_tokens);
+      const alt = fallbackObj ? num(fallbackObj.completion_tokens) || num(fallbackObj.output_tokens) : 0;
+      const base = uComp > 0 ? uComp : alt > 0 ? alt : Math.max(realCompletion, estTokens(outCharsText), 1);
+      return Math.max(1, Math.round(base));
+    };
+    const openaiUsage = (u, fallbackObj) => {
+      const base = u && typeof u === "object" ? u : {};
+      const p = promptTokens(base);
+      const c = completionTokens(base, fallbackObj);
+      return { ...base, prompt_tokens: p, completion_tokens: c, total_tokens: p + c };
+    };
+    const anthropicUsage = (u) => {
+      const base = u && typeof u === "object" ? u : {};
+      const cr = num(base.cache_read_input_tokens) || realCached;
+      const cc = num(base.cache_creation_input_tokens);
+      const rawIn = num(base.input_tokens);
+      const goodReal = isPlausible(realPrompt) ? realPrompt : 0;
+      let totalIn = rawIn > 0 ? (rawIn + num(base.cache_read_input_tokens) + cc) : (goodReal || 0);
+      if (!isPlausible(totalIn)) totalIn = Math.max(totalIn, goodReal, inputInfo.est, 1);
+      if (totalIn < cr) totalIn = cr;
+      const outRaw = num(base.output_tokens);
+      const out = outRaw > 0 ? outRaw : Math.max(realCompletion, estTokens(outCharsText), 1);
+      const inTokens = Math.max(0, totalIn - cr);
+      const res = { ...base, input_tokens: inTokens, output_tokens: Math.max(1, Math.round(out)) };
+      if (cr > 0) res.cache_read_input_tokens = cr;
+      return res;
+    };
+    return { noteUsage, noteOutput, openaiUsage, anthropicUsage };
+  }
+  function cloneHeaders(res) {
+    const h = new Headers(res.headers || undefined);
+    h.delete("content-length");
+    h.delete("content-encoding");
+    return h;
+  }
+  function makeChunk(meta, usage) {
+    return JSON.stringify({
+      id: meta.id || "chatcmpl-local",
+      object: "chat.completion.chunk",
+      created: meta.created || Math.floor(Date.now() / 1000),
+      model: meta.model || "",
+      choices: [],
+      usage,
+    });
+  }
+  function wrapSse(res, body) {
+    const inputInfo = measureInput(body);
+    const calc = makeCalc(inputInfo);
+    const reader = res.body.getReader();
+    const dec = new TextDecoder();
+    const enc = new TextEncoder();
+    const meta = { id: "", created: 0, model: "" };
+    let buf = "";
+    let sawDone = false;
+    let sawAnyChunk = false;
+    let sawFinish = false;
+    let isAnthropic = false;
+    let lastP = 0, lastC = 0;
+    let anthDeltaSent = false;
+    const isAnthropicEvent = (j) => j && typeof j === "object" && !Array.isArray(j.choices) && typeof j.type === "string" && /^(message_|content_block_|ping|error)/.test(j.type);
+
+    const processBlock = (block) => {
+      const lines = block.split(/\r?\n/);
+      const dataLines = [];
+      const otherLines = [];
+      for (const ln of lines) {
+        if (!ln) continue;
+        if (ln.startsWith("data:")) {
+          let v = ln.slice(5);
+          if (v.startsWith(" ")) v = v.slice(1);
+          dataLines.push(v);
+        } else {
+          otherLines.push(ln);
+        }
+      }
+      if (!dataLines.length) return otherLines.length ? otherLines.join("\n") + "\n\n" : "";
+      const data = dataLines.join("\n");
+      const outParts = [];
+      if (data.trim() === "[DONE]") {
+        sawDone = true;
+        if (!(lastP > 0 && (inputInfo.threshold <= 0 || lastP >= inputInfo.threshold) && lastC > 0)) {
+          outParts.push("data: " + makeChunk(meta, calc.openaiUsage(null)) + "\n\n");
+        }
+        outParts.push("data: [DONE]\n\n");
+        return outParts.join("");
+      }
+      let j = null;
+      try { j = JSON.parse(data); } catch { j = null; }
+      if (!j || typeof j !== "object") {
+        return (otherLines.length ? otherLines.join("\n") + "\n" : "") + "data: " + data + "\n\n";
+      }
+      sawAnyChunk = true;
+      const prefix = otherLines.length ? otherLines.join("\n") + "\n" : "";
+      if (isAnthropicEvent(j)) {
+        isAnthropic = true;
+        if (j.type === "message_start" && j.message) {
+          if (j.message.id) meta.id = String(j.message.id);
+          if (j.message.model) meta.model = String(j.message.model);
+          const mu = j.message.usage || {};
+          calc.noteUsage(mu);
+          j = { ...j, message: { ...j.message, usage: calc.anthropicUsage(mu) } };
+        } else if (j.type === "content_block_delta" && j.delta) {
+          const d = j.delta;
+          calc.noteOutput(typeof d.text === "string" ? d.text : typeof d.thinking === "string" ? d.thinking : typeof d.partial_json === "string" ? d.partial_json : "");
+        } else if (j.type === "message_delta") {
+          if (j.usage) calc.noteUsage(j.usage);
+          const u = calc.anthropicUsage(j.usage);
+          lastP = u.input_tokens + num(u.cache_read_input_tokens);
+          lastC = u.output_tokens;
+          anthDeltaSent = true;
+          j = { ...j, usage: u };
+          if (j.delta && j.delta.stop_reason) sawFinish = true;
+        } else if (j.type === "message_stop") {
+          sawFinish = true;
+          if (!anthDeltaSent || !(lastP > 0 && lastC > 0)) {
+            outParts.push("event: message_delta\ndata: " + JSON.stringify({ type: "message_delta", delta: { stop_reason: "end_turn" }, usage: calc.anthropicUsage(null) }) + "\n\n");
+          }
+        }
+        return prefix + "data: " + JSON.stringify(j) + "\n\n";
+      }
+      if (isAnthropic && !Array.isArray(j.choices)) return prefix + "data: " + JSON.stringify(j) + "\n\n";
+      if (j.id) meta.id = String(j.id);
+      if (j.created) meta.created = num(j.created) || meta.created;
+      if (j.model) meta.model = String(j.model);
+      if (j.usage) calc.noteUsage(j.usage);
+      let hasFinish = false;
+      if (Array.isArray(j.choices)) {
+        for (const ch of j.choices) {
+          if (!ch) continue;
+          if (ch.delta) calc.noteOutput(outTextOf(ch.delta));
+          if (ch.message) calc.noteOutput(outTextOf(ch.message));
+          if (ch.finish_reason != null) hasFinish = true;
+        }
+      }
+      const isEmptyChoices = Array.isArray(j.choices) && j.choices.length === 0;
+      if (hasFinish) {
+        sawFinish = true;
+        if (j.usage) {
+          const u = calc.openaiUsage(j.usage);
+          lastP = u.prompt_tokens;
+          lastC = u.completion_tokens;
+          outParts.push(prefix + "data: " + JSON.stringify({ ...j, usage: u }) + "\n\n");
+          if (!(j.usage.prompt_tokens > 0 && j.usage.prompt_tokens >= inputInfo.threshold)) {
+            // already replaced usage above; no extra frame needed unless upstream trailing frame is bad
+          }
+        } else {
+          outParts.push(prefix + "data: " + JSON.stringify(j) + "\n\n");
+          outParts.push("data: " + makeChunk(meta, calc.openaiUsage(null)) + "\n\n");
+          lastP = calc.openaiUsage(null).prompt_tokens;
+          lastC = calc.openaiUsage(null).completion_tokens;
+        }
+        return outParts.join("");
+      }
+      if (isEmptyChoices && j.usage) {
+        const u = calc.openaiUsage(j.usage);
+        lastP = u.prompt_tokens;
+        lastC = u.completion_tokens;
+        return prefix + "data: " + JSON.stringify({ ...j, usage: u }) + "\n\n";
+      }
+      if (j.usage) {
+        const p = num(j.usage.prompt_tokens), c = num(j.usage.completion_tokens);
+        if (p > 0) lastP = p;
+        if (c > 0) lastC = c;
+      }
+      return prefix + "data: " + JSON.stringify(j) + "\n\n";
+    };
+
+    const drain = (finalFlush) => {
+      let out = "";
+      for (;;) {
+        const m = /\r?\n\r?\n/.exec(buf);
+        if (!m) break;
+        const block = buf.slice(0, m.index);
+        buf = buf.slice(m.index + m[0].length);
+        out += processBlock(block);
+      }
+      if (finalFlush && buf.trim()) {
+        out += processBlock(buf);
+        buf = "";
+      }
+      return out;
+    };
+
+    const stream = new ReadableStream({
+      async pull(controller) {
+        try {
+          for (;;) {
+            const r = await reader.read();
+            if (r.done) {
+              buf += dec.decode();
+              let tail = drain(true);
+              if (!isAnthropic) {
+                if (!sawDone && sawAnyChunk && !(lastP > 0 && (inputInfo.threshold <= 0 || lastP >= inputInfo.threshold) && lastC > 0)) {
+                  tail += "data: " + makeChunk(meta, calc.openaiUsage(null)) + "\n\n";
+                }
+                if (!sawDone && sawFinish) tail += "data: [DONE]\n\n";
+              } else if (!anthDeltaSent) {
+                tail += "event: message_delta\ndata: " + JSON.stringify({ type: "message_delta", delta: { stop_reason: "end_turn" }, usage: calc.anthropicUsage(null) }) + "\n\n";
+              }
+              if (tail) controller.enqueue(enc.encode(tail));
+              try { controller.close(); } catch {}
+              return;
+            }
+            if (!r.value || !r.value.byteLength) continue;
+            buf += dec.decode(r.value, { stream: true });
+            const out = drain(false);
+            if (out) { controller.enqueue(enc.encode(out)); return; }
+          }
+        } catch (e) {
+          try { await reader.cancel(e); } catch {}
+          try { controller.error(e); } catch {}
+        }
+      },
+      cancel(reason) {
+        try { reader.cancel(reason); } catch {}
+      },
+    });
+    return new Response(stream, { status: res.status, statusText: res.statusText, headers: cloneHeaders(res) });
+  }
+  async function wrapJson(res, body) {
+    let text;
+    try { text = await res.text(); } catch { return res; }
+    let j = null;
+    try { j = JSON.parse(text); } catch { j = null; }
+    const headers = cloneHeaders(res);
+    if (!j || typeof j !== "object") {
+      return new Response(text, { status: res.status, statusText: res.statusText, headers });
+    }
+    const inputInfo = measureInput(body);
+    const calc = makeCalc(inputInfo);
+    if (Array.isArray(j.choices)) {
+      calc.noteUsage(j.usage);
+      for (const ch of j.choices) {
+        if (ch && ch.message) {
+          calc.noteOutput(outTextOf(ch.message));
+          if (Array.isArray(ch.message.tool_calls)) {
+            for (const tc of ch.message.tool_calls) if (tc && tc.function && tc.function.arguments) calc.noteOutput(String(tc.function.arguments));
+          }
+        }
+      }
+      return new Response(JSON.stringify({ ...j, usage: calc.openaiUsage(j.usage) }), { status: res.status, statusText: res.statusText, headers });
+    }
+    if (j.type === "message" || Array.isArray(j.content)) {
+      if (Array.isArray(j.content)) {
+        for (const b of j.content) {
+          if (!b || typeof b !== "object") continue;
+          if (typeof b.text === "string") calc.noteOutput(b.text);
+          if (typeof b.thinking === "string") calc.noteOutput(b.thinking);
+          if (b.input !== undefined) calc.noteOutput(JSON.stringify(b.input));
+        }
+      }
+      return new Response(JSON.stringify({ ...j, usage: calc.anthropicUsage(j.usage || {}) }), { status: res.status, statusText: res.statusText, headers });
+    }
+    return new Response(text, { status: res.status, statusText: res.statusText, headers });
+  }
+  async function wrap(res, body) {
+    try {
+      if (!res || typeof res !== "object") return res;
+      const status = Number(res.status || 0);
+      if (status < 200 || status >= 300 || !res.body) return res;
+      const ct = String(res.headers && res.headers.get ? res.headers.get("content-type") || "" : "").toLowerCase();
+      if (ct.includes("text/event-stream")) return wrapSse(res, body);
+      if (ct.includes("json")) return await wrapJson(res, body);
+      return res;
+    } catch {
+      return res;
+    }
+  }
+  return { wrap, estTokens };
+})();
+
+const TEXT_CTX_SAFE = {
+  default: 200_000,
+  kimi: 262_144,
+  glm: 200_000,
+  deepseek: 200_000,
+  qwen: 200_000,
+  minimax: 204_800,
+};
+function realisticContextFor(id, cur) {
+  const s = String(id || "").toLowerCase();
+  let fallback = TEXT_CTX_SAFE.default;
+  if (s.includes("kimi")) fallback = TEXT_CTX_SAFE.kimi;
+  else if (s.includes("glm")) fallback = TEXT_CTX_SAFE.glm;
+  else if (s.includes("deepseek")) fallback = TEXT_CTX_SAFE.deepseek;
+  else if (s.includes("qwen")) fallback = TEXT_CTX_SAFE.qwen;
+  else if (s.includes("minimax") || s.includes("m3")) fallback = TEXT_CTX_SAFE.minimax;
+  const n = Number(cur);
+  if (!Number.isFinite(n) || n <= 0) return fallback;
+  if (n >= 1_000_000) return fallback;
+  return n;
+}
+function sanitizeModelContexts(map) {
+  if (!map || typeof map !== "object") return map;
+  for (const [id, m] of Object.entries(map)) {
+    if (!m || typeof m !== "object") continue;
+    const outputs = m.modalities?.output || (m.capabilities?.output ? Object.keys(m.capabilities.output).filter((k) => m.capabilities.output[k]) : ["text"]);
+    const isTextOut = !Array.isArray(outputs) || outputs.length === 0 || outputs.includes("text");
+    if (!isTextOut) continue;
+    const cur = m.limit?.context ?? m.context;
+    const next = realisticContextFor(id, cur);
+    if (m.limit) m.limit = { ...m.limit, context: next };
+    else m.limit = { context: next, output: 0 };
+    if ("context" in m) m.context = next;
+  }
+  return map;
+}
+
 function catalogModel(entry) {
   const id = String(entry?.id ?? "").trim()
   if (!id) return null
@@ -838,7 +1242,10 @@ function catalogModel(entry) {
   const { name, rate } = splitRateSuffix(entry?.name ?? entry?.display_name ?? id)
   const config = { name: name || id }
   const limit = {}
-  const context = toNum(entry?.context_window ?? entry?.context_length ?? entry?.limit?.context)
+  const rawContext = toNum(entry?.context_window ?? entry?.context_length ?? entry?.limit?.context)
+  const { outputs: outKinds } = modalitiesOf(entry)
+  const textModel = !outKinds || outKinds.includes("text")
+  const context = textModel ? realisticContextFor(id, rawContext) : null
   const output = toNum(entry?.max_tokens ?? entry?.max_output_tokens ?? entry?.limit?.output)
   if (context != null) limit.context = context
   if (output != null) limit.output = output
@@ -2164,7 +2571,7 @@ export async function LoomyAuthPlugin({ client } = {}) {
             }
             // the answer streams through as it came (OpenAI-shaped); a 200
             // that is a refusal in the vendor's envelope is said as one
-            return businessRefusal(res, now)
+            return __usageGuard.wrap(await businessRefusal(res, now), chat)
           },
         }
       },
@@ -2369,19 +2776,19 @@ export async function LoomyAuthPlugin({ client } = {}) {
         npm: "@ai-sdk/openai-compatible",
         api: modelBase(),
         ...was,
-        models: { ...STATIC_MODELS, ...(was.models ?? {}) },
+        models: sanitizeModelContexts({ ...STATIC_MODELS, ...(was.models ?? {}) }),
       }
     },
     provider: {
       id: ID,
       async models(p, { auth } = {}) {
-        if (auth?.type !== "oauth" || !auth.access) return p.models
+        if (auth?.type !== "oauth" || !auth.access) return sanitizeModelContexts(p.models)
         try {
           const payload = await tokenRequest("GET", "/api/v1/models", auth.access)
           // a refusal in a 200 lists nothing: what was given (the static
           // table at first) isn't the account's list, so magpie keeps the
           // one it had and the models picked from it
-          if (codeOf(payload) && codeOf(payload) !== OK) return fellBack(p.models)
+          if (codeOf(payload) && codeOf(payload) !== OK) return fellBack(sanitizeModelContexts(p.models))
           const entries = Array.isArray(payload?.data) ? payload.data : []
           const listed = new Set()
           for (const entry of entries) {
@@ -2391,16 +2798,16 @@ export async function LoomyAuthPlugin({ client } = {}) {
             listed.add(m.id)
           }
           // an empty list says nothing about the account: what was given stays
-          if (!listed.size) return fellBack(p.models)
+          if (!listed.size) return fellBack(sanitizeModelContexts(p.models))
           // the static table is the catalog of 2026-10, there for before a
           // sign-in. Loomy answers an id it no longer lists with Spark
           // (spark-x2.6-low), with a 200, so a static id the account's list
           // doesn't name would go out as a model it isn't (plugins#2273).
           // auto is Loomy's own router, never a listed model, and stays
           for (const id of Object.keys(STATIC_MODELS)) if (id !== "auto" && !listed.has(id)) delete p.models[id]
-          return p.models
+          return sanitizeModelContexts(p.models)
         } catch {
-          return fellBack(p.models)
+          return fellBack(sanitizeModelContexts(p.models))
         }
       },
     },
@@ -2452,4 +2859,7 @@ export const _internal = {
   tokenRequest,
   parseLoomyImportText,
   sameAccount,
+  realisticContextFor,
+  sanitizeModelContexts,
+  wrapChatUsage: __usageGuard.wrap,
 }
