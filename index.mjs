@@ -431,7 +431,7 @@ const errorResponse = (status, message, extraHeaders = null, code = null) =>
 // opts.overloaded=true 时改写为这种形态；opts.status 可改状态码；不再无依据地给 429 补 Retry-After:15 / 503 补 10。
 function overloadedResponse(said) {
   const words = String(said ?? "").replace(/\s+/g, " ").trim().slice(0, 600) || "no detail"
-  return errorResponse(503, `Loomy upstream is overloaded (capacity busy, please retry shortly): ${words}`, { "x-magpie-sign-in": "kept" })
+  return errorResponse(503, `Loomy upstream is overloaded (capacity busy, please retry shortly): ${words}`, { "x-magpie-sign-in": "kept", "retry-after": "10" })
 }
 
 // Non-auth upstream errors pass status through and always keep the sign-in. Only AUTH_CODES say expired.
