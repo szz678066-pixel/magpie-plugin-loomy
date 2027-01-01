@@ -270,8 +270,11 @@ function totalOf(dailyWallet, dailyLeft, permanent) {
 class SignedOut extends Error {}
 const expired = (message) => Object.assign(new Error(message), { signIn: "expired" })
 
-const errorResponse = (status, message) =>
-  new Response(JSON.stringify({ error: { message } }), { status, headers: { "content-type": "application/json" } })
+const errorResponse = (status, message, extraHeaders = null, code = null) =>
+  new Response(JSON.stringify({ error: { message, ...(code ? { code, type: status === 429 ? "rate_limit_error" : "api_error" } : {}), status } }), {
+    status,
+    headers: { "content-type": "application/json", ...(extraHeaders || {}) },
+  })
 
 // Non-auth upstream errors (429 rate limit, 5xx, bare 403 WAF) pass status and
 // Retry-After through and always keep the sign-in. Only AUTH_CODES say expired.
@@ -281,8 +284,22 @@ async function upstreamErrorPassthrough(res, prefix, preReadBody) {
   try { said = messageOf(JSON.parse(raw)) } catch {}
   const headers = { "content-type": "application/json", "x-magpie-sign-in": "kept" }
   const ra = res.headers.get("retry-after")
+  // 1.0.9：上游容量型繁忙 429（如「模型服务当前繁忙」）不带 retry-after 时，Magpie 网关 passing 会原地 1/2/4s 连打同一号 3 次再换号，
+  // 3 个号×多轮放大成 12 倍请求风暴。补 Retry-After（默认 15s > longestPause 8s）让网关换下一账号并在全忙时按 vendorTimed 等恢复。
+  let upCode = null
+  try { const pj = JSON.parse(raw); upCode = pj?.error?.code ?? pj?.code ?? null } catch {}
+  const st = res.status
   if (ra) headers["retry-after"] = ra
-  return new Response(JSON.stringify({ error: { message: `${prefix}: ${said || raw.slice(0, 4096) || "无错误说明"}` } }), { status: res.status, headers })
+  else if (st === 429) headers["retry-after"] = "15"
+  else if (st === 503) headers["retry-after"] = "10"
+  return new Response(JSON.stringify({
+    error: {
+      message: `${prefix}: ${said || raw.slice(0, 4096) || "无错误说明"}`,
+      type: st === 429 ? "rate_limit_error" : "api_error",
+      code: upCode ?? (st === 429 ? "rate_limit_error" : undefined),
+      status: st,
+    },
+  }), { status: st, headers })
 }
 
 /**
@@ -448,8 +465,16 @@ async function businessRefusal(res, a) {
     r.headers.set("x-magpie-sign-in", "expired")
     return r
   }
-  const r = errorResponse(502, `Loomy 拒绝了请求：${said || "无错误说明"}（code=${code}）`)
-  r.headers.set("x-magpie-sign-in", "kept")
+  // 1.0.9：上游在 HTTP 200 JSON 信封里回限流/繁忙码时，不再伪装成 502（502 会让网关误判账号故障并原地重试）。
+  const rawCode = String(payload?.code ?? "")
+  const httpSt = Number(payload?.httpStatus ?? payload?.status) || 0
+  const isRateText = /限流|请求过于频繁|频率|繁忙|稍后重试|too many|rate.?limit/i.test(String(said || ""))
+  if (httpSt === 429 || (isRateText && !/登录/.test(String(said || "")))) {
+    const retrySec = 15
+    const r = errorResponse(429, `Loomy 上游繁忙或限流：${said || "无错误说明"}（code=${rawCode}）`, { "x-magpie-sign-in": "kept", "retry-after": String(retrySec) }, "rate_limit_error")
+    return r
+  }
+  const r = errorResponse(502, `Loomy 拒绝了请求：${said || "无错误说明"}（code=${code}）`, { "x-magpie-sign-in": "kept" }, rawCode || code)
   return r
 }
 
@@ -2829,6 +2854,8 @@ export const _internal = {
   vendorSaid,
   BODY_CAP,
   businessRefusal,
+  upstreamErrorPassthrough,
+  deniedStatus,
   ID,
   NAME,
   STATIC_MODELS,

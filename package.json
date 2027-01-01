@@ -1,6 +1,6 @@
 {
   "name": "magpie-plugin-loomy",
-  "version": "1.0.8",
+  "version": "1.0.9",
   "description": "Loomy（讯飞）Magpie 插件：纯 token 每日签到 2000 积分 + 8 个新手任务自动领取（共 10000 积分）+ 余额查询与多模型网关",
   "type": "module",
   "main": "./chrome-entry.mjs",
