@@ -79,16 +79,37 @@ function lapsedText(a, said) {
 // models come from the live list only; the loader draws with them through
 // /images/generations, #609). The live list replaces or extends this —
 // entries here only make the picker usable before the first sign-in.
+// 1.0.10：官方倍率（来源 johor 官方包 README / 厂商 docs，2027-01-01 核对）。宿主 info() 合并 config 静态模型时会剥掉 rate/rateWas/free，
+// 所以每个返回给宿主的模型对象都必须显式带这些字段（applyFeeFields），绝不裸返回 p.models。
+// spark-x2.6 自 2026-11-20 起计费 x2.5，绝不能标 free。Hy4-Flash / auto 官方未公布倍率，不编。
+const KNOWN_RATES = {
+  "spark-x2.6": { rate: 2.5 },
+  "spark-x": { free: true, rateWas: 2.5 },
+  "deepseek-v4.1-flash": { rate: 2.0 },
+  "deepseek-v4.1-flash-1214": { rate: 2.0 },
+  "deepseek-v4.1-flash-1017": { rate: 2.0 },
+  "deepseek-v4-flash-0731": { rate: 3.0 },
+  "minimax-m3": { rate: 4.0 },
+  "kimi-k2.6": { rate: 6.5 },
+  "qwen-3.8-max": { rate: 12.0 },
+  "glm-5.3-flash": { rate: 0.8 },
+  "qwen3.8-flash": { rate: 0.8 },
+  "mimo-v2.5": { rate: 3.3 },
+}
+function knownRateOf(id) {
+  const k = String(id ?? "").trim().toLowerCase()
+  return KNOWN_RATES[k] ?? null
+}
 const STATIC_MODELS = {
-  "DeepSeek-V4.1-Flash": { name: "DeepSeek V4.1 Flash (x2.0)", limit: { context: 1_000_000, output: 393_216 } },
-  "deepseek-v4-flash-0731": { name: "DeepSeek V4 Flash 0731 (x3.0)", limit: { context: 200_000, output: 384_000 } },
-  "MiniMax-M3": { name: "MiniMax M3 (x4.0)", limit: { context: 200_000, output: 512_000 } },
-  "Kimi-k2.6": { name: "Kimi k2.6 (x6.5)", limit: { context: 262_144, output: 65_536 } },
-  "qwen-3.8-max": { name: "Qwen 3.8 Max (x12.0)", limit: { context: 200_000, output: 65_536 } },
-  "GLM-5.3-Flash": { name: "GLM 5.3 Flash (x0.8)", limit: { context: 1_048_576, output: 131_072 } },
-  "qwen3.8-flash": { name: "qwen 3.8 flash (x0.8)", limit: { context: 1_000_000, output: 131_072 } },
-  "spark-x": { name: "Spark-X2.5 (限时免费) (x0.0)", limit: { context: 200_000, output: 65_536 } },
-  "mimo-v2.5": { name: "MiMo V2.5 (x3.3)", limit: { context: 200_000, output: 131_072 } },
+  "DeepSeek-V4.1-Flash": { name: "DeepSeek V4.1 Flash (x2.0)", rate: 2.0, limit: { context: 1_000_000, output: 393_216 } },
+  "deepseek-v4-flash-0731": { name: "DeepSeek V4 Flash 0731 (x3.0)", rate: 3.0, limit: { context: 200_000, output: 384_000 } },
+  "MiniMax-M3": { name: "MiniMax M3 (x4.0)", rate: 4.0, limit: { context: 200_000, output: 512_000 } },
+  "Kimi-k2.6": { name: "Kimi k2.6 (x6.5)", rate: 6.5, limit: { context: 262_144, output: 65_536 } },
+  "qwen-3.8-max": { name: "Qwen 3.8 Max (x12.0)", rate: 12.0, limit: { context: 200_000, output: 65_536 } },
+  "GLM-5.3-Flash": { name: "GLM 5.3 Flash (x0.8)", rate: 0.8, limit: { context: 1_048_576, output: 131_072 } },
+  "qwen3.8-flash": { name: "qwen 3.8 flash (x0.8)", rate: 0.8, limit: { context: 1_000_000, output: 131_072 } },
+  "spark-x": { name: "Spark-X2.5 (限时免费)", free: true, rateWas: 2.5, limit: { context: 200_000, output: 65_536 } },
+  "mimo-v2.5": { name: "MiMo V2.5 (x3.3)", rate: 3.3, limit: { context: 200_000, output: 131_072 } },
   auto: { name: "自动 · 均衡" },
 }
 
@@ -194,8 +215,137 @@ const toNum = (v) => {
   const n = typeof v === "number" ? v : typeof v === "string" && v.trim() ? Number(v) : NaN
   return Number.isFinite(n) ? n : null
 }
-const codeOf = (payload) => String(payload?.code ?? "").trim()
-const messageOf = (payload) => String(payload?.desc ?? payload?.message ?? "").trim()
+// 1.0.10：同时认识 OpenAI 形 {error:{message,code}} 信封，否则 200 里的错误会被当成功放行。
+const codeOf = (payload) => String(payload?.code ?? payload?.error?.code ?? "").trim()
+const messageOf = (payload) => String(payload?.desc ?? payload?.message ?? payload?.error?.message ?? payload?.msg ?? "").trim()
+
+// ── 1.0.10 限流/过载治理 ────────────────────────────────────────────────────
+// 上游是共享池（iflytek-spark-loomy-2）：1–2 并发就间歇回 429「模型服务当前繁忙」（无 Retry-After）或 200 信封限流码。
+// 1.0.9 直接透传 429 会让 Magpie 网关落 failRate 账号级 60s 起阶梯冷却并连坐整号所有模型（「用一下就限流」）。
+// 这里在插件内做：全 Loomy 账号共享的 FIFO 并发闸 + 最小发车间隔 + 池级退避 + 重试吸收；耗尽后才回
+// 503 + "overloaded"（网关 restOverload 只冷该账号该模型 30s 阶梯）。积分/额度不足绝不吸收（立即透传给网关轮换账号）。
+const CREDIT_WORDS = /积分.{0,8}(不足|余额不足|用完|耗尽|不够)|余额不足|欠费|请充值|insufficient.?(quota|balance|credit)|credits? (are )?exhausted|quota.?exceeded|out of credits|payment required/i
+function isCreditRefusal({ status, code, said }) {
+  const s = String(said ?? "")
+  const c = String(code ?? "")
+  if (CREDIT_WORDS.test(s)) return true
+  if (Number(status) === 402) return true
+  if (/积分|余额|欠费|充值/.test(s)) return true
+  if (/insufficient_quota|quota_exceeded|balance/i.test(c)) return true
+  return false
+}
+const LOOMY_MAX_CONCURRENT = (() => {
+  const n = Number(process.env.LOOMY_MAX_CONCURRENT)
+  return Number.isFinite(n) && n >= 1 ? Math.min(3, Math.floor(n)) : 2
+})()
+const LOOMY_MIN_GAP_MS = 700
+const LOOMY_RETRY_BUDGET_MS = 30_000
+const LOOMY_BACKOFFS_MS = [1500, 3000, 5000, 8000]
+const __loomyLimiter = (() => {
+  if (globalThis.__loomyLimiterState) return globalThis.__loomyLimiterState
+  const st = {
+    active: 0,
+    queue: [],
+    nextStartAt: 0,
+    poolBlockedUntil: 0,
+    maxConcurrent: LOOMY_MAX_CONCURRENT,
+    aborted: { value: false },
+  }
+  globalThis.__loomyLimiterState = st
+  return st
+})()
+const abortedSleep = (ms, signal) =>
+  new Promise((resolve, reject) => {
+    if (signal?.aborted) return reject(abortErr())
+    let t = null
+    const onAbort = () => {
+      if (t) clearTimeout(t)
+      reject(abortErr())
+    }
+    t = setTimeout(() => {
+      signal?.removeEventListener?.("abort", onAbort)
+      resolve()
+    }, ms)
+    signal?.addEventListener?.("abort", onAbort, { once: true })
+  })
+const releasePermit = (st) => {
+  st.active = Math.max(0, st.active - 1)
+  const next = st.queue.shift()
+  if (next) next()
+}
+const abortErr = () => Object.assign(new Error("aborted"), { name: "AbortError" })
+async function acquirePermit(st, signal, now = Date.now) {
+  for (;;) {
+    if (signal?.aborted) throw abortErr()
+    const t = now()
+    if (st.active < st.maxConcurrent && t >= st.poolBlockedUntil && t >= st.nextStartAt) {
+      st.active++
+      st.nextStartAt = t + LOOMY_MIN_GAP_MS + Math.floor(Math.random() * 250)
+      return
+    }
+    if (st.active < st.maxConcurrent) {
+      const until = Math.max(st.poolBlockedUntil, st.nextStartAt)
+      await abortedSleep(Math.max(10, Math.min(until - t, 250)), signal)
+      continue
+    }
+    await new Promise((resolve, reject) => {
+      let settled = false
+      const wake = () => {
+        if (settled) return
+        settled = true
+        signal?.removeEventListener?.("abort", onAbort)
+        resolve()
+      }
+      const onAbort = () => {
+        if (settled) return
+        settled = true
+        const i = st.queue.indexOf(wake)
+        if (i >= 0) st.queue.splice(i, 1)
+        reject(abortErr())
+      }
+      st.queue.push(wake)
+      signal?.addEventListener?.("abort", onAbort, { once: true })
+    })
+  }
+}
+function releaseOnStreamEnd(st, res, signal) {
+  // 单 reader 包装（不用 tee），读完成/取消/出错/客户端取消都释放 permit
+  const src = res.body
+  if (!src) { releasePermit(st); return res }
+  let released = false
+  const done = () => { if (!released) { released = true; releasePermit(st) } }
+  const reader = src.getReader()
+  signal?.addEventListener?.("abort", done, { once: true })
+  const wrapped = new ReadableStream({
+    async pull(controller) {
+      try {
+        const { done: d, value } = await reader.read()
+        if (d) { done(); controller.close(); return }
+        controller.enqueue(value)
+      } catch (e) { done(); controller.error(e) }
+    },
+    async cancel(reason) {
+      try { await reader.cancel(reason) } catch {}
+      done()
+    },
+  })
+  const out = new Response(wrapped, { status: res.status, statusText: res.statusText, headers: res.headers })
+  // 响应标志透传（如 url/redirected）
+  return out
+}
+// 给失败尝试做指数退避；尊重上游给的小 retry-after（≤15s）
+function backoffDelayMs(attempt, retryAfterSec) {
+  const base = LOOMY_BACKOFFS_MS[Math.min(attempt, LOOMY_BACKOFFS_MS.length - 1)]
+  const jitter = Math.floor(Math.random() * 400)
+  let d = base + jitter
+  if (retryAfterSec && Number.isFinite(retryAfterSec)) d = Math.max(d, Math.min(retryAfterSec, 15) * 1000)
+  return d
+}
+const retryAfterOf = (res) => {
+  const ra = res?.headers?.get?.("retry-after")
+  const n = Number(ra)
+  return Number.isFinite(n) && n > 0 ? n : 0
+}
 
 const beijingMidnight = () => Math.floor((Date.now() + 8 * 3600e3) / 86400e3) * 86400e3 + 86400e3 - 8 * 3600e3
 
@@ -276,25 +426,34 @@ const errorResponse = (status, message, extraHeaders = null, code = null) =>
     headers: { "content-type": "application/json", ...(extraHeaders || {}) },
   })
 
-// Non-auth upstream errors (429 rate limit, 5xx, bare 403 WAF) pass status and
-// Retry-After through and always keep the sign-in. Only AUTH_CODES say expired.
-async function upstreamErrorPassthrough(res, prefix, preReadBody) {
+// 1.0.10：最终透传统一写 503 + 英文 "overloaded"（不含额度/积分/余额/quota 词）。Magpie 网关 failure() 走 demandRefused→failOther
+// →restOverload(c.restID()) 只冷该账号该模型 30s 阶梯，不连坐整号、不占账号级 rate 冷却阶梯、不触发 vendorTimed。
+// opts.overloaded=true 时改写为这种形态；opts.status 可改状态码；不再无依据地给 429 补 Retry-After:15 / 503 补 10。
+function overloadedResponse(said) {
+  const words = String(said ?? "").replace(/\s+/g, " ").trim().slice(0, 600) || "no detail"
+  return errorResponse(503, `Loomy upstream is overloaded (capacity busy, please retry shortly): ${words}`, { "x-magpie-sign-in": "kept" })
+}
+
+// Non-auth upstream errors pass status through and always keep the sign-in. Only AUTH_CODES say expired.
+// opts.overloaded: 网关侧按「厂商过载」处理（503+overloaded）；opts.status 覆盖状态码；opts.code 覆盖 code；opts.retryAfter 显式给出才附 Retry-After。
+async function upstreamErrorPassthrough(res, prefix, preReadBody, opts = null) {
   const raw = preReadBody !== null && preReadBody !== undefined ? preReadBody : await res.text().catch(() => "")
   let said = ""
   try { said = messageOf(JSON.parse(raw)) } catch {}
   const headers = { "content-type": "application/json", "x-magpie-sign-in": "kept" }
+  let upCode = opts?.code ?? null
+  try { const pj = JSON.parse(raw); if (upCode == null) upCode = pj?.error?.code ?? pj?.code ?? null } catch {}
+  const st = opts?.status ?? res.status
   const ra = res.headers.get("retry-after")
-  // 1.0.9：上游容量型繁忙 429（如「模型服务当前繁忙」）不带 retry-after 时，Magpie 网关 passing 会原地 1/2/4s 连打同一号 3 次再换号，
-  // 3 个号×多轮放大成 12 倍请求风暴。补 Retry-After（默认 15s > longestPause 8s）让网关换下一账号并在全忙时按 vendorTimed 等恢复。
-  let upCode = null
-  try { const pj = JSON.parse(raw); upCode = pj?.error?.code ?? pj?.code ?? null } catch {}
-  const st = res.status
-  if (ra) headers["retry-after"] = ra
-  else if (st === 429) headers["retry-after"] = "15"
-  else if (st === 503) headers["retry-after"] = "10"
+  if (opts?.retryAfter != null) headers["retry-after"] = String(opts.retryAfter)
+  else if (ra && !opts?.overloaded) headers["retry-after"] = ra
+  const bodyText = said || raw.slice(0, 4096) || "无错误说明"
+  if (opts?.overloaded) {
+    return errorResponse(st, `${prefix} (overloaded, capacity busy): ${bodyText}`, headers, upCode ?? undefined)
+  }
   return new Response(JSON.stringify({
     error: {
-      message: `${prefix}: ${said || raw.slice(0, 4096) || "无错误说明"}`,
+      message: `${prefix}: ${bodyText}`,
       type: st === 429 ? "rate_limit_error" : "api_error",
       code: upCode ?? (st === 429 ? "rate_limit_error" : undefined),
       status: st,
@@ -333,7 +492,7 @@ function retryableRefusal(status, body) {
   if (!TOO_LONG_SAID.test(body)) return null
   return new Response(body.replace(TOO_LONG_SAID, TOO_LONG_REWORDED), {
     status,
-    headers: { "content-type": "application/json", "x-loomy-vendor-status": String(status) },
+    headers: { "content-type": "application/json", "x-magpie-sign-in": "kept", "x-loomy-vendor-status": String(status) },
   })
 }
 
@@ -421,6 +580,7 @@ function bodyCapRefusal(status, body, sent) {
       status: 413,
       headers: {
         "content-type": "application/json",
+        "x-magpie-sign-in": "kept",
         "x-loomy-vendor-status": String(status),
         "x-loomy-body-bytes": String(sent),
       },
@@ -465,14 +625,19 @@ async function businessRefusal(res, a) {
     r.headers.set("x-magpie-sign-in", "expired")
     return r
   }
-  // 1.0.9：上游在 HTTP 200 JSON 信封里回限流/繁忙码时，不再伪装成 502（502 会让网关误判账号故障并原地重试）。
-  const rawCode = String(payload?.code ?? "")
-  const httpSt = Number(payload?.httpStatus ?? payload?.status) || 0
-  const isRateText = /限流|请求过于频繁|频率|繁忙|稍后重试|too many|rate.?limit/i.test(String(said || ""))
-  if (httpSt === 429 || (isRateText && !/登录/.test(String(said || "")))) {
-    const retrySec = 15
-    const r = errorResponse(429, `Loomy 上游繁忙或限流：${said || "无错误说明"}（code=${rawCode}）`, { "x-magpie-sign-in": "kept", "retry-after": String(retrySec) }, "rate_limit_error")
-    return r
+  // 1.0.10：200 信封里的容量型繁忙/限流一律按厂商过载给 503+overloaded（只冷该账号该模型），不再给 429+Retry-After:15 连坐整号。
+  const rawCode = String(payload?.code ?? payload?.error?.code ?? "")
+  const httpSt = Number(payload?.httpStatus ?? payload?.status ?? payload?.error?.status) || 0
+  const isRateText = /限流|请求过于频繁|过于频繁|频率|繁忙|稍后重试|too many|rate.?limit|overload|high demand/i.test(String(said || ""))
+  if ((httpSt === 429 || (isRateText && !/登录/.test(String(said || "")))) && !isCreditRefusal({ status: httpSt, code: rawCode, said })) {
+    return overloadedResponse(`${said || "限流/繁忙"}（code=${rawCode || httpSt}）`)
+  }
+  // [OI] 形 200 错误信封（{error:{message,code,status}}）带非容量错误的也绝不能当成功放行
+  if (payload.error && typeof payload.error === "object" && !payload.choices) {
+    const st0 = Number(payload.error.status) || 502
+    const st = st0 >= 400 && st0 < 600 ? st0 : 502
+    const hdrs = { "x-magpie-sign-in": "kept" }
+    return errorResponse(st, `Loomy 返回错误：${said || "无错误说明"}`, hdrs, String(rawCode || "") || undefined)
   }
   const r = errorResponse(502, `Loomy 拒绝了请求：${said || "无错误说明"}（code=${code}）`, { "x-magpie-sign-in": "kept" }, rawCode || code)
   return r
@@ -511,6 +676,158 @@ async function deniedStatus(res, a) {
 function deniedText(status, said) {
   const words = String(said ?? "").replace(/\s+/g, " ").trim().slice(0, 300)
   return `Loomy 网关返回 HTTP ${status}，不是登录失效（Loomy 的登录失效是 HTTP 200 加业务码 100002），多半是代理或网络拦截了这次请求${words ? `：${words}` : ""}`
+}
+
+// 1.0.10：chat 专用尝试函数，受池级限流器管辖，带可重试判定与 200 信封限流检测。
+// 返回值：{ kind: "done", res } 表示已可交付（含 businessRefusal/__usageGuard 后）；
+//        { kind: "retry", delayMs, note } 表示本次失败可重试；
+//        { kind: "abort" } 客户端已取消（原样 rethrow）；
+//        { kind: "final", res } 已构造好最终 Response（不可重试）。
+async function loomyChatOnce({ limiter, input, init, chat, body, sent, now, modelBase, clientHeaders, chatHeaders, getAuth, a, sessionRef }) {
+  const signal = init.signal
+  let permitHeld = false
+  try {
+    await acquirePermit(limiter, signal)
+    permitHeld = true
+    const nowAuth = (await getAuth()) ?? a
+    const session = nowAuth?.access ?? a?.access ?? sessionRef?.session
+    if (!session) return { kind: "final", res: errorResponse(401, "Loomy 登录态缺失，请重新登录") }
+    let res
+    try {
+      res = await fetch(`${modelBase()}/chat/completions`, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json;charset=utf-8",
+          Accept: "text/event-stream",
+          token: session,
+          Authorization: `Bearer ${session}`,
+          ...clientHeaders(nowAuth),
+          ...chatHeaders(nowAuth, headersOf(input, init)),
+        },
+        body,
+        signal,
+      })
+    } catch (e) {
+      if (signal?.aborted || e?.name === "AbortError") { releasePermit(limiter); permitHeld = false; return { kind: "abort", error: e } }
+      releasePermit(limiter); permitHeld = false
+      return { kind: "retry", note: `network: ${e?.message ?? e}` }
+    }
+    if (res.status === 401 || res.status === 403) {
+      releasePermit(limiter); permitHeld = false
+      return { kind: "final", res: await deniedStatus(res, nowAuth) }
+    }
+    if (!res.ok) {
+      const raw = await res.text().catch(() => "")
+      releasePermit(limiter); permitHeld = false
+      // 额度/积分不足：绝不吸收，立即透传给网关轮换账号
+      const parsed = (() => { try { return JSON.parse(raw) } catch { return null } })()
+      const said = parsed ? messageOf(parsed) : raw.slice(0, 400)
+      const code = parsed ? (codeOf(parsed) || "") : ""
+      if (isCreditRefusal({ status: res.status, code, said })) {
+        const hdr = { "content-type": "application/json", "x-magpie-sign-in": "kept" }
+        if (parsed) return { kind: "final", res: upstreamErrorPassthrough(res, `Loomy 上游返回 ${res.status}`, raw) }
+        return { kind: "final", res: errorResponse(res.status === 402 ? 402 : res.status, `Loomy 额度不足：${said || raw.slice(0, 400) || "无错误说明"}`, hdr) }
+      }
+      const refusal = retryableRefusal(res.status, raw)
+      if (refusal) return { kind: "final", res: refusal }
+      const capped = bodyCapRefusal(res.status, raw, sent)
+      if (capped) return { kind: "final", res: capped }
+      // 容量/限流/过载：可重试
+      const isBusy = res.status === 429 || res.status === 503 || res.status === 529 || res.status === 502 || res.status === 504
+      const ra = retryAfterOf(res)
+      if (isBusy) {
+        const d = backoffDelayMs(0, ra)
+        return { kind: "retry", delayMs: d, retryAfter: ra, note: `HTTP ${res.status}${said ? `: ${said.slice(0, 120)}` : ""}` }
+      }
+      return { kind: "final", res: upstreamErrorPassthrough(res, `Loomy 上游返回 ${res.status}`, raw) }
+    }
+    // 200：检查 content-type；JSON 可能是 200 信封错误（限流/登录失效），SSE 直接交付但先挂 permit 释放
+    const ct = res.headers.get("content-type") ?? ""
+    if (/event-stream/i.test(ct)) {
+      const wrapped = releaseOnStreamEnd(limiter, res, signal)
+      permitHeld = false // 移交到流结束
+      const guarded = await businessRefusal(wrapped, nowAuth)
+      return { kind: "final", res: __usageGuard.wrap(guarded, chat) }
+    }
+    if (/json/i.test(ct)) {
+      const text = await res.text()
+      const headers = new Headers(res.headers)
+      headers.delete("content-length"); headers.delete("content-encoding")
+      let payload = null
+      try { payload = JSON.parse(text) } catch {}
+      const code = payload ? codeOf(payload) : ""
+      const said = payload ? messageOf(payload) : ""
+      const httpSt = payload ? Number(payload.httpStatus ?? payload.status ?? payload.error?.status) || 0 : 0
+      const isErrEnvelope = payload && typeof payload === "object" && !Array.isArray(payload) && (code || payload.error) && code !== OK
+      if (isErrEnvelope) {
+        releasePermit(limiter); permitHeld = false
+        if (AUTH_CODES.has(code)) {
+          const r = errorResponse(401, lapsedText(nowAuth, said || `code=${code}`))
+          r.headers.set("x-magpie-sign-in", "expired")
+          return { kind: "final", res: r }
+        }
+        if (isCreditRefusal({ status: httpSt, code, said })) {
+          const st = Number(payload?.status ?? payload?.error?.status) || 402
+          const r = errorResponse(st, `Loomy 额度不足：${said || "无错误说明"}（code=${code}）`, { "x-magpie-sign-in": "kept" }, code || undefined)
+          return { kind: "final", res: r }
+        }
+        const isRateText = /限流|请求过于频繁|过于频繁|频率|繁忙|稍后重试|too many|rate.?limit|overload|high demand/i.test(said) && !/登录/.test(said)
+        if (httpSt === 429 || isRateText) {
+          return { kind: "retry", note: `200-envelope rate: ${said.slice(0, 120)}`, envelopeRate: true }
+        }
+        const st0 = Number(payload?.error?.status) || 502
+        const st = st0 >= 400 && st0 < 600 ? st0 : 502
+        return { kind: "final", res: errorResponse(st, `Loomy 返回错误：${said || "无错误说明"}（code=${code}）`, { "x-magpie-sign-in": "kept" }, code || undefined) }
+      }
+      // 正常 JSON 响应：释放 permit，交回原始 body
+      releasePermit(limiter); permitHeld = false
+      const rebuilt = new Response(text, { status: res.status, statusText: res.statusText, headers })
+      return { kind: "final", res: __usageGuard.wrap(rebuilt, chat) }
+    }
+    // 其他 content-type：当作流，绑定 permit 释放
+    const wrapped = releaseOnStreamEnd(limiter, res, signal)
+    permitHeld = false
+    return { kind: "final", res: __usageGuard.wrap(await businessRefusal(wrapped, nowAuth), chat) }
+  } catch (e) {
+    if (permitHeld) releasePermit(limiter)
+    if (signal?.aborted || e?.name === "AbortError") return { kind: "abort", error: e }
+    return { kind: "retry", note: `exception: ${e?.message ?? e}` }
+  }
+}
+
+// 1.0.10 重试吸收循环：预算 30s、最多 5 轮；池级退避在所有等待者间共享；耗尽后回 503 overloaded。
+async function loomyChatWithRetry(args) {
+  const { init, getAuth, a } = args
+  const signal = init.signal
+  const limiter = __loomyLimiter
+  const started = Date.now()
+  let attempt = 0
+  let lastNote = ""
+  for (;;) {
+    if (signal?.aborted) throw abortErr()
+    const r = await loomyChatOnce({ ...args, limiter })
+    if (r.kind === "abort") throw r.error
+    if (r.kind === "final") return r.res
+    lastNote = r.note || lastNote
+    // 此轮失败：若为容量型，给共享池设置短退避，让后续等待者一起歇一会
+    const delay = r.retryAfter != null ? Math.max(backoffDelayMs(attempt, r.retryAfter), backoffDelayMs(attempt)) : backoffDelayMs(attempt)
+    const now = Date.now()
+    if (r.retryAfter != null || /HTTP 429|HTTP 503|overload|rate/i.test(r.note || "")) {
+      limiter.poolBlockedUntil = Math.max(limiter.poolBlockedUntil, now + Math.min(delay, 5000))
+    }
+    if (attempt >= LOOMY_BACKOFFS_MS.length || now - started >= LOOMY_RETRY_BUDGET_MS) {
+      return overloadedResponse(lastNote || "upstream capacity busy")
+    }
+    if (now + delay - started > LOOMY_RETRY_BUDGET_MS + 2000) {
+      return overloadedResponse(lastNote || "upstream capacity busy")
+    }
+    try {
+      await abortedSleep(delay, signal)
+    } catch (e) {
+      throw e
+    }
+    attempt++
+  }
 }
 
 async function bodyText(input, init) {
@@ -841,20 +1158,35 @@ function rewriteImagesToTags(body) {
 // (agent2api models.rs)
 function splitRateSuffix(name) {
   const trimmed = String(name ?? "").trimEnd()
+  // 1.0.10：先剥掉「(限时免费)」「(免费)」「(free)」这类标记：绝不当成数字倍率，标 free。
+  let working = trimmed
+  let free = false
+  let rateWas
+  const freeTag = /\s*[（(]\s*(限时免费|免费|free)\s*[）)]\s*$/i
+  if (freeTag.test(working)) {
+    working = working.replace(freeTag, "").trimEnd()
+    free = true
+  }
   for (const [close, open] of [
     [")", "("],
     ["）", "（"],
   ]) {
-    if (!trimmed.endsWith(close)) continue
-    const body = trimmed.slice(0, -1)
+    if (!working.endsWith(close)) continue
+    const body = working.slice(0, -1)
     const at = body.lastIndexOf(open)
     if (at < 0) continue
     const inner = body.slice(at + 1).trim()
     if (!/^x\d+(\.\d+)?$/i.test(inner)) return { name: trimmed, rate: undefined }
     const bare = body.slice(0, at).trimEnd()
+    const n = Number(inner.slice(1))
+    if (n === 0) {
+      // x0.0 实为免费限时档：标 free，不当倍率 0
+      return { name: bare || trimmed, rate: undefined, free: true, rateWas }
+    }
+    if (free) return { name: bare || trimmed, rate: undefined, free: true, rateWas: n }
     return { name: bare || trimmed, rate: inner.toLowerCase() }
   }
-  return { name: trimmed, rate: undefined }
+  return { name: working || trimmed, rate: undefined, ...(free ? { free: true } : {}) }
 }
 // ── local usage guard: non-zero, realistic usage on chat responses ──────────
 const __usageGuard = (() => {
@@ -1263,7 +1595,7 @@ function catalogModel(entry) {
   const id = String(entry?.id ?? "").trim()
   if (!id) return null
   const caps = entry?.capabilities ?? {}
-  const { name, rate } = splitRateSuffix(entry?.name ?? entry?.display_name ?? id)
+  const { name, rate, free, rateWas } = splitRateSuffix(entry?.name ?? entry?.display_name ?? id)
   const config = { name: name || id }
   const limit = {}
   const rawContext = toNum(entry?.context_window ?? entry?.context_length ?? entry?.limit?.context)
@@ -1288,7 +1620,61 @@ function catalogModel(entry) {
     }
   }
   if (rate) config.rate = rate
+  if (free) config.free = true
+  if (rateWas != null) config.rateWas = rateWas
+  // 1.0.10：厂商未在 name 给倍率时，用官方倍率表按 id 补（数字 rate / free）；都没有就不写，绝不编。
+  const known = knownRateOf(id)
+  if (known) {
+    if (known.free) config.free = true
+    else if (known.rate != null && config.rate == null) config.rate = known.rate
+    if (known.rateWas != null && config.rateWas == null) config.rateWas = known.rateWas
+  }
+  // 上游直接给的倍率字段（若有）
+  const upstreamRate = toNum(entry?.rate ?? entry?.multiplier ?? entry?.rate_multiplier ?? entry?.price_factor ?? entry?.priceFactor)
+  if (upstreamRate != null && upstreamRate > 0 && config.rate == null) config.rate = upstreamRate
   return { id, config }
+}
+
+// 1.0.10：applyFeeFields 保证每个要交给宿主的模型对象都显式带 rate/free/rateWas（宿主会剥 config 里的）。
+// 无已知倍率的模型：删掉 rate/rateWas，绝不留下 undefined 或伪造值。
+function rateNum(v) {
+  if (typeof v === "number") return Number.isFinite(v) && v > 0 ? v : null
+  if (typeof v === "string") {
+    const s = v.trim().replace(/^[xX×]\s*/, "")
+    if (!s) return null
+    const n = Number(s)
+    return Number.isFinite(n) && n > 0 ? n : null
+  }
+  return null
+}
+function applyFeeFields(map) {
+  if (!map || typeof map !== "object") return map
+  for (const [id, m] of Object.entries(map)) {
+    if (!m || typeof m !== "object") continue
+    const known = knownRateOf(id) ?? knownRateOf(m.id)
+    let rate = rateNum(m.rate)
+    if (known && known.rate != null) rate = known.rate
+    let free = known ? known.free === true : m.free === true
+    let rateWas = rateNum(m.rateWas)
+    if (rateWas == null && known && known.rateWas != null) rateWas = known.rateWas
+    if (free) {
+      m.free = true
+      delete m.rate
+      if (rateWas != null && rateWas > 0) m.rateWas = rateWas
+      else delete m.rateWas
+    } else if (rate != null && rate > 0) {
+      m.rate = rate
+      delete m.free
+      if (rateWas != null && rateWas > rate) m.rateWas = rateWas
+      else delete m.rateWas
+    } else {
+      delete m.rate
+      delete m.free
+      if (rateWas != null && rateWas > 0) m.rateWas = rateWas
+      else delete m.rateWas
+    }
+  }
+  return map
 }
 
 // listedModel is the vendor's entry as the models hook gives it: the
@@ -2564,38 +2950,7 @@ export async function LoomyAuthPlugin({ client } = {}) {
             // (messages, system, tools, tool calls) and the JSON around it
             const body = JSON.stringify(chat)
             const sent = Buffer.byteLength(body, "utf8")
-            let res
-            try {
-              res = await fetch(`${modelBase()}/chat/completions`, {
-                method: "POST",
-                headers: {
-                  // charset=utf-8 is load-bearing: without it the upstream
-                  // reads the body as GBK and CJK text arrives corrupted
-                  "Content-Type": "application/json;charset=utf-8",
-                  Accept: "text/event-stream",
-                  token: session,
-                  Authorization: `Bearer ${session}`,
-                  ...clientHeaders(now),
-                  ...chatHeaders(now, headersOf(input, init)),
-                },
-                body,
-                signal: init.signal,
-              })
-            } catch (e) {
-              return errorResponse(502, e?.message ?? String(e))
-            }
-            if (res.status === 401 || res.status === 403) return deniedStatus(res, now)
-            if (!res.ok) {
-              const raw = await res.text().catch(() => "")
-              const refusal = retryableRefusal(res.status, raw)
-              if (refusal) return refusal
-              const capped = bodyCapRefusal(res.status, raw, sent)
-              if (capped) return capped
-              return upstreamErrorPassthrough(res, `Loomy 上游返回 ${res.status}`, refusal || capped ? null : raw)
-            }
-            // the answer streams through as it came (OpenAI-shaped); a 200
-            // that is a refusal in the vendor's envelope is said as one
-            return __usageGuard.wrap(await businessRefusal(res, now), chat)
+            return loomyChatWithRetry({ input, init, chat, body, sent, now, modelBase, clientHeaders, chatHeaders, getAuth, a, sessionRef: { session } })
           },
         }
       },
@@ -2806,13 +3161,13 @@ export async function LoomyAuthPlugin({ client } = {}) {
     provider: {
       id: ID,
       async models(p, { auth } = {}) {
-        if (auth?.type !== "oauth" || !auth.access) return sanitizeModelContexts(p.models)
+        if (auth?.type !== "oauth" || !auth.access) return applyFeeFields(sanitizeModelContexts(p.models))
         try {
           const payload = await tokenRequest("GET", "/api/v1/models", auth.access)
           // a refusal in a 200 lists nothing: what was given (the static
           // table at first) isn't the account's list, so magpie keeps the
           // one it had and the models picked from it
-          if (codeOf(payload) && codeOf(payload) !== OK) return fellBack(sanitizeModelContexts(p.models))
+          if (codeOf(payload) && codeOf(payload) !== OK) return fellBack(applyFeeFields(sanitizeModelContexts(p.models)))
           const entries = Array.isArray(payload?.data) ? payload.data : []
           const listed = new Set()
           for (const entry of entries) {
@@ -2822,16 +3177,16 @@ export async function LoomyAuthPlugin({ client } = {}) {
             listed.add(m.id)
           }
           // an empty list says nothing about the account: what was given stays
-          if (!listed.size) return fellBack(sanitizeModelContexts(p.models))
+          if (!listed.size) return fellBack(applyFeeFields(sanitizeModelContexts(p.models)))
           // the static table is the catalog of 2026-10, there for before a
           // sign-in. Loomy answers an id it no longer lists with Spark
           // (spark-x2.6-low), with a 200, so a static id the account's list
           // doesn't name would go out as a model it isn't (plugins#2273).
           // auto is Loomy's own router, never a listed model, and stays
           for (const id of Object.keys(STATIC_MODELS)) if (id !== "auto" && !listed.has(id)) delete p.models[id]
-          return sanitizeModelContexts(p.models)
+          return applyFeeFields(sanitizeModelContexts(p.models))
         } catch {
-          return fellBack(sanitizeModelContexts(p.models))
+          return fellBack(applyFeeFields(sanitizeModelContexts(p.models)))
         }
       },
     },
@@ -2867,6 +3222,20 @@ export const _internal = {
   rewriteImagesToTags,
   splitRateSuffix,
   catalogModel,
+  KNOWN_RATES,
+  knownRateOf,
+  applyFeeFields,
+  rateNum,
+  isCreditRefusal,
+  overloadedResponse,
+  __loomyLimiter,
+  loomyChatOnce,
+  loomyChatWithRetry,
+  acquirePermit,
+  releasePermit,
+  releaseOnStreamEnd,
+  abortedSleep,
+  backoffDelayMs,
   normalizePhone,
   makeBase,
   toNum,
