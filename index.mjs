@@ -80,13 +80,13 @@ function lapsedText(a, said) {
 // /images/generations, #609). The live list replaces or extends this —
 // entries here only make the picker usable before the first sign-in.
 const STATIC_MODELS = {
-  "DeepSeek-V4.1-Flash": { name: "DeepSeek V4.1 Flash (x2.0)", limit: { context: 200_000, output: 384_000 } },
+  "DeepSeek-V4.1-Flash": { name: "DeepSeek V4.1 Flash (x2.0)", limit: { context: 1_000_000, output: 393_216 } },
   "deepseek-v4-flash-0731": { name: "DeepSeek V4 Flash 0731 (x3.0)", limit: { context: 200_000, output: 384_000 } },
   "MiniMax-M3": { name: "MiniMax M3 (x4.0)", limit: { context: 200_000, output: 512_000 } },
   "Kimi-k2.6": { name: "Kimi k2.6 (x6.5)", limit: { context: 262_144, output: 65_536 } },
   "qwen-3.8-max": { name: "Qwen 3.8 Max (x12.0)", limit: { context: 200_000, output: 65_536 } },
-  "GLM-5.3-Flash": { name: "GLM 5.3 Flash (x0.8)", limit: { context: 200_000, output: 131_072 } },
-  "qwen3.8-flash": { name: "qwen 3.8 flash (x0.8)", limit: { context: 200_000, output: 131_072 } },
+  "GLM-5.3-Flash": { name: "GLM 5.3 Flash (x0.8)", limit: { context: 1_048_576, output: 131_072 } },
+  "qwen3.8-flash": { name: "qwen 3.8 flash (x0.8)", limit: { context: 1_000_000, output: 131_072 } },
   "spark-x": { name: "Spark-X2.5 (限时免费) (x0.0)", limit: { context: 200_000, output: 65_536 } },
   "mimo-v2.5": { name: "MiMo V2.5 (x3.3)", limit: { context: 200_000, output: 131_072 } },
   auto: { name: "自动 · 均衡" },
@@ -1216,7 +1216,6 @@ function realisticContextFor(id, cur) {
   else if (s.includes("minimax") || s.includes("m3")) fallback = TEXT_CTX_SAFE.minimax;
   const n = Number(cur);
   if (!Number.isFinite(n) || n <= 0) return fallback;
-  if (n >= 1_000_000) return fallback;
   return n;
 }
 function sanitizeModelContexts(map) {
