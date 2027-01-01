@@ -1556,12 +1556,12 @@ const __usageGuard = (() => {
 })();
 
 const TEXT_CTX_SAFE = {
-  default: 200_000,
-  kimi: 262_144,
-  glm: 200_000,
-  deepseek: 200_000,
-  qwen: 200_000,
-  minimax: 204_800,
+  default: 1048576,
+  kimi: 1048576,
+  glm: 1048576,
+  deepseek: 1048576,
+  qwen: 1048576,
+  minimax: 1048576,
 };
 function realisticContextFor(id, cur) {
   const s = String(id || "").toLowerCase();
@@ -1602,7 +1602,7 @@ function catalogModel(entry) {
   const { outputs: outKinds } = modalitiesOf(entry)
   const textModel = !outKinds || outKinds.includes("text")
   const context = textModel ? realisticContextFor(id, rawContext) : null
-  const output = toNum(entry?.max_tokens ?? entry?.max_output_tokens ?? entry?.limit?.output)
+  const output = toNum(entry?.max_tokens ?? entry?.max_output_tokens ?? entry?.limit?.output) || (textModel ? 131072 : undefined)
   if (context != null) limit.context = context
   if (output != null) limit.output = output
   if (Object.keys(limit).length) config.limit = limit
