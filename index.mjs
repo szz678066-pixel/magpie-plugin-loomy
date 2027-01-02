@@ -3057,6 +3057,7 @@ export async function LoomyAuthPlugin({ client } = {}) {
       // "claimed" with a credit this call can't be shown to have given
       // local patch: magpie-plugin-loomy enhancement v1 (token-native checkin 2000 + onboarding tasks + open browser)
       async checkin(getAuth, options = {}) {
+        await __checkinPace(ID, options, (o) => !!(o?.force || o?.manual || o?.verifySlider))
         let a
         try { a = await getAuth() } catch (e) { return { outcome: "failed", message: `读取账号凭证异常：${e?.message || e}`, until: new Date(Date.now() + 3600_000).toISOString(), signIn: "kept" } }
         if (a?.type !== "oauth" || !a.access) return { outcome: "failed", message: "Loomy 未登录或缺少 session", until: nextLoomyBj0020Iso(), signIn: "expired" }
