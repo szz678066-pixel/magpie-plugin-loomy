@@ -3103,8 +3103,12 @@ export async function LoomyAuthPlugin({ client } = {}) {
           if (r?.outcome === "captcha") {
             const a = await getAuth().catch(() => null)
             if (a?.access) {
-              runLoomySliderActionV1(a, true).catch(() => null)
-              return { ...r, message: String(r.message || "") + "（已同步弹出该账号的滑块验证窗口，请在窗口内完成滑块）" }
+              // 有验证单 → 弹专用滑块窗口（滑完自动补签）；上游没给验证单 → 直接弹带登录态的 Loomy 窗口
+              const ch = __loomyChallengeMem.get(identityOfLoomy(a))
+              const hasChallenge = Boolean(ch?.verificationId) && !(ch.expiresAt && ch.expiresAt < Date.now())
+              if (hasChallenge) runLoomySliderActionV1(a, true).catch(() => null)
+              else openLoomyBrowserV1(a).catch(() => null)
+              return { ...r, message: String(r.message || "") + (hasChallenge ? "（已同步弹出该账号的滑块验证窗口，请在窗口内完成滑块）" : "（已同步弹出带该账号登录态的 Loomy 窗口，请在窗口内完成验证并签到）") }
             }
           }
           return r
