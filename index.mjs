@@ -13,6 +13,24 @@ import { spawn } from "node:child_process"
 
 import { createHash, createHmac, randomUUID } from "node:crypto"
 
+// check-in pacing (local patch 2027-01-02): the host's check-in loop puts no gap between accounts, so a
+// provider's accounts all reach the vendor in the same second. Space the starts of consecutive check-ins
+// of this provider by MIN + random(0..JITTER) ms. Manual presses (when marked) are not delayed.
+const __ckLastStart = globalThis.__ckPaceLast || (globalThis.__ckPaceLast = {});
+async function __checkinPace(key, opts, manualFn) {
+  try {
+    const isManual = (typeof manualFn === "function" && manualFn(opts)) || opts?.manual === true || opts?.force === true || opts?.soon === true;
+    if (isManual || process.env.MAGPIE_NO_CHECKIN_PACING === "1") return;
+    const MIN = Math.max(0, Number(process.env.MAGPIE_CHECKIN_PACE_MIN_MS) || 15000);
+    const JIT = Math.max(0, Number(process.env.MAGPIE_CHECKIN_PACE_JITTER_MS) || 20000);
+    const now = Date.now();
+    const prev = Number(__ckLastStart[key]) || 0;
+    const wait = Math.max(0, prev + MIN + Math.floor(Math.random() * (JIT + 1)) - now);
+    if (wait > 0) await new Promise((r) => setTimeout(r, Math.min(wait, 60000)));
+    __ckLastStart[key] = Date.now();
+  } catch {}
+}
+
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms))
 const ID = "loomy"
 const NAME = "Loomy（讯飞）"
