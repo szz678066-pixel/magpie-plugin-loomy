@@ -3096,7 +3096,19 @@ export async function LoomyAuthPlugin({ client } = {}) {
         }
       },
       async action(getAuth, provider, { id } = {}) {
-        if (id === "checkin") return authHooks.checkin(getAuth, {})
+        if (id === "checkin") {
+          // 人在卡片上点「立即签到」：不走后台节流，且遇到滑块时直接把该账号的滑块验证窗口弹出来
+          //（不用再多点一次「滑块验证并补签」）；窗口打开后由后台服务自动完成验证并补签。
+          const r = await authHooks.checkin(getAuth, { manual: true })
+          if (r?.outcome === "captcha") {
+            const a = await getAuth().catch(() => null)
+            if (a?.access) {
+              runLoomySliderActionV1(a, true).catch(() => null)
+              return { ...r, message: String(r.message || "") + "（已同步弹出该账号的滑块验证窗口，请在窗口内完成滑块）" }
+            }
+          }
+          return r
+        }
         if (id === "open_browser") {
           const a = await getAuth()
           if (!a?.access) return { message: "该账号没有登录态", signIn: "expired" }
